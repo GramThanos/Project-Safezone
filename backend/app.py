@@ -23,7 +23,7 @@ from src.routes.inventory import inventory_bp
 from src.routes.invitations import invitations_bp
 from src.routes.notifications import notifications_bp
 from src.routes.reports import reports_bp
-from src.routes.push import push_bp
+from src.routes.push import push_bp, push_admin_bp
 from src.routes.shop import coins_bp, shop_bp
 from src.routes.shop_admin import shop_admin_bp
 from src.routes.leaderboard import leaderboard_bp, leaderboard_admin_bp
@@ -96,6 +96,7 @@ app.register_blueprint(invitations_bp)
 app.register_blueprint(notifications_bp)
 app.register_blueprint(reports_bp)
 app.register_blueprint(push_bp)
+app.register_blueprint(push_admin_bp)
 app.register_blueprint(coins_bp)
 app.register_blueprint(shop_bp)
 app.register_blueprint(shop_admin_bp)

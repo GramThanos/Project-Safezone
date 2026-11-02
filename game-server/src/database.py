@@ -77,6 +77,9 @@ def _run_migrations():
         # Idle auto-sleep timeout; 0 (the default) keeps the old behaviour of
         # staying up until somebody stops the server.
         "ALTER TABLE servers ADD COLUMN IF NOT EXISTS idle_sleep_seconds INTEGER NOT NULL DEFAULT 0",
+        # Answer a waking join with a message on the player's connect screen.
+        "ALTER TABLE servers ADD COLUMN IF NOT EXISTS wake_reply_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+        "ALTER TABLE servers ADD COLUMN IF NOT EXISTS wake_message TEXT NULL",
     ]
     # Each statement gets its own transaction so one failure cannot poison the rest.
     for stmt in statements:

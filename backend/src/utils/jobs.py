@@ -399,32 +399,28 @@ def crate_reminder(session, params=None):
     """Remind everyone with notifications on whose daily crate is still waiting.
 
     Once a day, at `crate_reminder_time` in the primary server's timezone - the
-    same clock the crate day itself runs on. The job runs every few minutes and
-    does nothing until that time comes; the first run inside the window sends,
-    and a Redis mark keyed to the day keeps every later run (and a second
-    scheduler) from sending again.
+    same clock the crate day itself runs on. The job runs every few minutes and,
+    until that time comes, returns without touching the database. Inside the
+    window each run reminds the waiting devices not yet reminded since today's
+    reminder time (`reminded_at`), so the first run reaches nearly everyone
+    and later ones only pick up the stragglers: a device subscribed after the
+    first send, or one whose batch the game-server could not take. A device a
+    push service answered for, either way, is not tried again that day.
 
-    The mark fails *closed*, unlike the alert cooldowns: an alert that goes out
-    twice is a duplicate, while a reminder that goes out every five minutes
-    because Redis is down is a reason to switch notifications off for good.
+    The guard is a column rather than a Redis mark, so there is nothing to fail
+    open or closed: a run that cannot stamp its devices cannot have read them
+    either. Two schedulers cannot overlap, because the job row stays claimed
+    until the send has finished.
 
-    Only subscriptions whose sign-in session is still alive are sent to. Every
-    run first deletes the ones whose session has expired, and the send deletes
-    those whose session was ended by a password change or "sign out
-    everywhere": a device nobody is signed in on stops getting reminders, and
-    signing in on it again binds it afresh.
+    Only subscriptions whose sign-in session is still alive are sent to. A
+    sending run deletes the ones whose session has expired, and those whose
+    session was ended by a password change or "sign out everywhere": a device
+    nobody is signed in on stops getting reminders, and signing in on it again
+    binds it afresh.
     """
     from src.models.event import Event
     from src.models.push_subscription import PushSubscription
     from src.utils import events, push
-    from src.utils.redis_utils import get_redis_connection
-
-    lapsed = (session.query(PushSubscription)
-              .filter((PushSubscription.session_expires_at.is_(None))
-                      | (PushSubscription.session_expires_at <= datetime.utcnow()))
-              .delete(synchronize_session=False))
-    if lapsed:
-        logger.info(f"crate_reminder: removed {lapsed} subscription(s) whose session expired")
 
     at = push.parse_time(settings.get('crate_reminder_time'))
     if at is None:
@@ -434,18 +430,18 @@ def crate_reminder(session, params=None):
     if not push.reminder_due(now_local, at):
         return f'not due: reminders go out at {at:%H:%M}'
     today = now_local.date()
+    since = push.utc_naive(push.window_start(now_local, at))
 
     event = events.system_event(session, Event.TYPE_DAILY)
     if not event or not event.enabled or not events.event_box_entries(session, event.id):
         return 'skipped: there is no daily crate to claim'
 
-    try:
-        first = get_redis_connection().set(f'push:crate-reminder:{today.isoformat()}', '1',
-                                           nx=True, ex=2 * 86400)
-    except Exception as e:
-        return f'skipped: could not check whether today was already sent ({e})'
-    if not first:
-        return f'already sent for {today}'
+    lapsed = (session.query(PushSubscription)
+              .filter((PushSubscription.session_expires_at.is_(None))
+                      | (PushSubscription.session_expires_at <= datetime.utcnow()))
+              .delete(synchronize_session=False))
+    if lapsed:
+        logger.info(f"crate_reminder: removed {lapsed} subscription(s) whose session expired")
 
     claimed = (session.query(UserBox.user_id)
                .filter(UserBox.source == UserBox.SOURCE_DAILY,
@@ -454,7 +450,9 @@ def crate_reminder(session, params=None):
                           PushSubscription.token_version, User.token_version)
             .join(User, User.id == PushSubscription.user_id)
             .filter(User.role != User.ROLE_BANNED,
-                    ~PushSubscription.user_id.in_(claimed))
+                    ~PushSubscription.user_id.in_(claimed),
+                    (PushSubscription.reminded_at.is_(None))
+                    | (PushSubscription.reminded_at < since))
             .all())
     # Made in a session that has since been ended. Deleted by id rather than
     # with a subquery, which MariaDB refuses on the table being deleted from.
@@ -465,7 +463,7 @@ def crate_reminder(session, params=None):
          .delete(synchronize_session=False))
     endpoints = [endpoint for _, endpoint, sub_tv, user_tv in rows if sub_tv == (user_tv or 0)]
     if not endpoints:
-        return 'nobody with notifications on has an unclaimed crate'
+        return 'nobody left to remind today'
 
     ttl = push.seconds_until_midnight(now_local)
 
@@ -475,9 +473,14 @@ def crate_reminder(session, params=None):
         from src.database import db
         outcomes = push.send(endpoints, ttl=ttl, topic='daily-crate')
         with db.get_db() as s:
-            sent, removed = push.record(s, outcomes)
-        logger.info(f"crate_reminder: delivered {sent} of {len(endpoints)}, "
-                    f"removed {removed} dead subscription(s)")
+            sent, removed = push.record(s, outcomes, reminded=True)
+        summary = f'delivered {sent} of {len(endpoints)}, removed {removed} dead'
+        problems = push.summarise_failures(outcomes)
+        if problems:
+            summary = f'{summary}; {problems}'
+        logger.info(f"crate_reminder: {summary}")
+        # Lands in the job's last result, which is where an operator looks.
+        return summary
 
     return f'reminding {len(endpoints)} device(s) of an unclaimed crate', deliver
 

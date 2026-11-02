@@ -13,7 +13,9 @@ const BLOCKED = {
 	denied: "Notifications are blocked for this site. Allow them in your browser's site settings, then come back here."
 };
 
-function NotificationSettings({ row = false }) {
+// `testing` (the admin Push page) allows turning it on while the reminder job
+// is off, so delivery can be tried before switching reminders on for everyone.
+function NotificationSettings({ row = false, testing = false }) {
 	const { status, reminder, busy, error, enable, disable } = usePush();
 
 	if (status === 'loading') return null;
@@ -33,7 +35,7 @@ function NotificationSettings({ row = false }) {
 				role="switch"
 				id={row ? 'push-switch-row' : 'push-switch'}
 				checked={on}
-				disabled={Boolean(blocked) || busy || (!on && !reminder?.enabled)}
+				disabled={Boolean(blocked) || busy || (!on && !reminder?.enabled && !testing)}
 				onChange={() => (on ? disable() : enable())}
 				aria-label="Crate reminders on this device"
 			/>

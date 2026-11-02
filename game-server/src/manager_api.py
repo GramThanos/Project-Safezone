@@ -30,6 +30,7 @@ import reward_boxes
 import server_templates
 import steam
 import rcon
+import raknet_door
 import webhook
 import mailer
 import push
@@ -457,6 +458,27 @@ def _validate_idle_sleep(value):
     return None
 
 
+def _validate_wake_reply(data):
+    """Validate the wake-reply fields. Returns an error string or None.
+
+    The message reaches a player's connect screen as an AccessDenied reason
+    (see raknet_door.py), so the checks are the wire's: the client splits the
+    reason on `##`, and control characters have no place on that screen.
+    """
+    if 'wake_reply_enabled' in data and not isinstance(data['wake_reply_enabled'], bool):
+        return 'wake_reply_enabled must be true or false'
+    message = data.get('wake_message')
+    if message is None:
+        return None
+    if not isinstance(message, str):
+        return 'wake_message must be a string'
+    if len(message.strip()) > raknet_door.MESSAGE_MAX_LEN:
+        return f'wake_message must be at most {raknet_door.MESSAGE_MAX_LEN} characters'
+    if '##' in message or any(ord(c) < 32 or ord(c) == 127 for c in message):
+        return 'wake_message may not contain "##" or control characters'
+    return None
+
+
 @app.route('/api/servers', methods=['POST'])
 @require_auth
 def create_server():
@@ -498,6 +520,9 @@ def create_server():
         return jsonify({'error': tz_error}), 400
     if 'is_primary' in data and not isinstance(data['is_primary'], bool):
         return jsonify({'error': 'is_primary must be true or false'}), 400
+    wake_error = _validate_wake_reply(data)
+    if wake_error:
+        return jsonify({'error': wake_error}), 400
 
     data = {
         'name': data.get('name', 'zomboid_server' + ''.join(random.choices(string.ascii_lowercase + string.digits, k=5))),
@@ -507,7 +532,9 @@ def create_server():
         'default_state': data.get('default_state', 'stopped'),
         'idle_sleep_seconds': data.get('idle_sleep_seconds') or 0,
         'timezone': (data.get('timezone') or '').strip() or None,
-        'is_primary': bool(data.get('is_primary'))
+        'is_primary': bool(data.get('is_primary')),
+        'wake_reply_enabled': data.get('wake_reply_enabled', True),
+        'wake_message': (data.get('wake_message') or '').strip() or None,
     }
     
     try:
@@ -557,6 +584,14 @@ def update_server(server_id):
         if idle_error:
             return jsonify({'error': idle_error}), 400
         to_update['idle_sleep_seconds'] = data['idle_sleep_seconds'] or 0
+    if 'wake_reply_enabled' in data or 'wake_message' in data:
+        wake_error = _validate_wake_reply(data)
+        if wake_error:
+            return jsonify({'error': wake_error}), 400
+        if 'wake_reply_enabled' in data:
+            to_update['wake_reply_enabled'] = data['wake_reply_enabled']
+        if 'wake_message' in data:
+            to_update['wake_message'] = (data['wake_message'] or '').strip() or None
     if 'hostname' in data:
         hostname = data['hostname']
         if hostname is not None and (not isinstance(hostname, str) or len(hostname) > 255):
@@ -1687,9 +1722,15 @@ def push_key():
 
     Created on first ask (see `push.py`); public by nature, but behind the token
     like everything else here - the backend hands it to signed-in players.
+    Also the contact used when the backend sends none, so the admin panel can
+    say when it is one Apple will refuse.
     """
     try:
-        return jsonify({'data': {'public_key': push.public_key()}})
+        return jsonify({'data': {
+            'public_key': push.public_key(),
+            'default_subject': config.PUSH_SUBJECT,
+            'default_subject_local': push.is_local_subject(config.PUSH_SUBJECT),
+        }})
     except Exception as e:
         _log(f"Push key unavailable: {e}")
         return jsonify({'error': 'Push notifications are unavailable'}), 500

@@ -71,6 +71,11 @@ class Server(Base):
     # Seconds a running server may sit with nobody online before it is put back
     # to sleep. 0 disables it, leaving the server up until somebody stops it.
     idle_sleep_seconds = Column(Integer, nullable=False, default=0)
+    # Whether a join that wakes the server is answered with `wake_message` (on
+    # the player's connect screen) rather than left to time out. NULL message
+    # means the default; see raknet_door.compose_reason.
+    wake_reply_enabled = Column(Boolean, nullable=False, default=True)
+    wake_message = Column(Text, nullable=True)
     created_at = Column(TIMESTAMP, server_default=sqlalchemy.func.now(), index=True)
 
     def __repr__(self):
@@ -90,6 +95,8 @@ class Server(Base):
             'is_primary': bool(self.is_primary),
             'default_state': self.default_state,
             'idle_sleep_seconds': self.idle_sleep_seconds or 0,
+            'wake_reply_enabled': self.wake_reply_enabled is not False,
+            'wake_message': self.wake_message,
             'created_at': self.created_at.isoformat() if self.created_at else None
         }
         return data

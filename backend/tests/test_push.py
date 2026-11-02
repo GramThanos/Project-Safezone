@@ -122,6 +122,52 @@ class TestRecord(PushDbTestCase):
         self.assertIsNotNone(left['ok'].last_sent_at)
         self.assertIsNone(left['failed'].last_sent_at)
 
+    def test_reminded_stamps_what_a_push_service_answered_for(self):
+        alice = self.user('alice')
+        for name in ('ok', 'failed', 'unsent'):
+            self.subscribe(alice, f'https://fcm.googleapis.com/{name}')
+        push.record(self.session, {
+            f'https://fcm.googleapis.com/{name}': {'result': name, 'status': None, 'reason': None}
+            for name in ('ok', 'failed', 'unsent')
+        }, reminded=True)
+        stamped = {row.endpoint.rsplit('/', 1)[1]: row.reminded_at is not None
+                   for row in self.session.query(PushSubscription)}
+        self.assertEqual(stamped, {'ok': True, 'failed': True, 'unsent': False})
+
+    def test_a_test_send_is_not_a_reminder(self):
+        row = self.subscribe(self.user('alice'), 'https://fcm.googleapis.com/x')
+        push.record(self.session, {'https://fcm.googleapis.com/x': {'result': 'ok'}})
+        self.assertIsNone(row.reminded_at)
+
+
+class TestContact(unittest.TestCase):
+    def contact(self, **values):
+        with mock.patch.object(push.settings, 'get', side_effect=values.get):
+            return push.vapid_subject()
+
+    def test_public_https_site(self):
+        self.assertEqual(self.contact(site_url='https://play.example.com'), 'https://play.example.com')
+
+    def test_falls_to_the_mail_sender(self):
+        self.assertEqual(self.contact(site_url='http://localhost:8080', smtp_from='ops@play.example.com'),
+                         'mailto:ops@play.example.com')
+        self.assertEqual(self.contact(smtp_user='ops@play.example.com'), 'mailto:ops@play.example.com')
+
+    def test_nothing_local(self):
+        # Apple refuses all of these with 403 BadJwtToken.
+        self.assertIsNone(self.contact(site_url='https://localhost', smtp_from='admin@localhost'))
+        self.assertIsNone(self.contact(site_url='https://pz.lan', smtp_from='Admin <a@b.com>'))
+        self.assertIsNone(self.contact(site_url='https://192.168.1.4'))
+
+    def test_failures_are_grouped(self):
+        summary = push.summarise_failures({
+            'a': {'result': 'ok'},
+            'b': {'result': 'failed', 'status': 403, 'reason': 'BadJwtToken'},
+            'c': {'result': 'failed', 'status': 403, 'reason': 'BadJwtToken'},
+            'd': {'result': 'unsent', 'status': None, 'reason': 'game-server answered 503'},
+        })
+        self.assertEqual(summary, '2 x 403 BadJwtToken, 1 x unsent game-server answered 503')
+
 
 class TestSessionBinding(PushDbTestCase):
     def test_bind_takes_the_tokens_session(self):
@@ -164,9 +210,6 @@ class TestCrateReminderJob(PushDbTestCase):
         self.session.add(EventBox(event_id=self.daily.id, box_id=box.id, weight=1.0))
         self.box = box
 
-        self.redis = mock.Mock()
-        self.redis.set.return_value = True
-        self.patch('src.utils.redis_utils.get_redis_connection', return_value=self.redis)
         self.settings = {'crate_reminder_time': '18:00'}
         mock_settings = mock.patch.object(jobs.settings, 'get', side_effect=self.settings.get)
         mock_settings.start()
@@ -193,15 +236,21 @@ class TestCrateReminderJob(PushDbTestCase):
                                  grant_date=self.TODAY))
         self.session.flush()
 
-    def endpoints_reminded(self):
-        result = self.run_job()
-        self.assertIsInstance(result, tuple, msg=result)
-        summary, deliver = result
-        with mock.patch.object(push, 'send', return_value={}) as send, \
+    def endpoints_reminded(self, result='ok'):
+        """Run the job and its send; every device answers ``result``."""
+        outcome = self.run_job()
+        self.assertIsInstance(outcome, tuple, msg=outcome)
+        summary, deliver = outcome
+
+        def send(endpoints, **kwargs):
+            return {e: {'result': result, 'status': 201 if result == 'ok' else 403,
+                        'reason': None if result == 'ok' else 'BadJwtToken'} for e in endpoints}
+
+        with mock.patch.object(push, 'send', side_effect=send) as sent, \
                 mock.patch('src.database.db') as db:
             db.get_db.return_value.__enter__.return_value = self.session
-            deliver()
-        return sorted(send.call_args.args[0])
+            self.last_summary = deliver()
+        return sorted(sent.call_args.args[0])
 
     def test_reminds_only_the_unclaimed_and_unbanned(self):
         waiting = self.user('waiting')
@@ -235,12 +284,15 @@ class TestCrateReminderJob(PushDbTestCase):
         self.assertEqual([r.endpoint for r in self.session.query(PushSubscription)],
                          ['https://fcm.googleapis.com/live'])
 
-    def test_expired_sessions_are_removed_even_when_not_due(self):
+    def test_not_due_touches_nothing(self):
+        # The job runs every few minutes all day; outside the window it costs
+        # no queries. A lapsed row waits for the next sending run.
         self.subscribe(self.user('p'), 'https://fcm.googleapis.com/lapsed',
                        expires_in=timedelta(minutes=-1))
         self.now = datetime(2026, 10, 4, 9, 0, tzinfo=ATHENS)
-        self.assertIn('not due', self.run_job())
-        self.assertEqual(self.session.query(PushSubscription).count(), 0)
+        with mock.patch.object(self.session, 'query', side_effect=AssertionError('queried')):
+            self.assertIn('not due', self.run_job())
+        self.assertEqual(self.session.query(PushSubscription).count(), 1)
 
     def test_sessions_ended_by_a_password_change_are_skipped_and_removed(self):
         player = self.user('player')
@@ -255,19 +307,37 @@ class TestCrateReminderJob(PushDbTestCase):
         self.subscribe(self.user('p'), 'https://fcm.googleapis.com/p')
         self.now = datetime(2026, 10, 4, 17, 55, tzinfo=ATHENS)
         self.assertIn('not due', self.run_job())
-        self.redis.set.assert_not_called()
 
-    def test_once_a_day(self):
+    def test_once_a_day_per_device(self):
         self.subscribe(self.user('p'), 'https://fcm.googleapis.com/p')
-        self.redis.set.return_value = None  # somebody already marked today
-        self.assertIn('already sent', self.run_job())
-        key = self.redis.set.call_args.args[0]
-        self.assertIn('2026-10-04', key)
+        self.assertEqual(self.endpoints_reminded(), ['https://fcm.googleapis.com/p'])
+        self.now = datetime(2026, 10, 4, 18, 10, tzinfo=ATHENS)
+        self.assertIn('nobody left', self.run_job())
 
-    def test_fails_closed_without_redis(self):
+    def test_a_device_subscribed_after_the_send_is_still_reminded(self):
+        player = self.user('p')
+        self.subscribe(player, 'https://fcm.googleapis.com/early')
+        self.endpoints_reminded()
+        self.subscribe(self.user('late'), 'https://fcm.googleapis.com/late')
+        self.assertEqual(self.endpoints_reminded(), ['https://fcm.googleapis.com/late'])
+
+    def test_a_refused_device_is_not_retried_the_same_day(self):
+        self.subscribe(self.user('p'), 'https://web.push.apple.com/p')
+        self.endpoints_reminded(result='failed')
+        self.assertIn('403 BadJwtToken', self.last_summary)
+        self.assertIn('nobody left', self.run_job())
+
+    def test_a_batch_the_relay_could_not_take_is_retried(self):
         self.subscribe(self.user('p'), 'https://fcm.googleapis.com/p')
-        self.redis.set.side_effect = ConnectionError('down')
-        self.assertIn('skipped', self.run_job())
+        self.endpoints_reminded(result='unsent')
+        self.assertEqual(self.endpoints_reminded(), ['https://fcm.googleapis.com/p'])
+
+    def test_reminded_yesterday_is_reminded_today(self):
+        row = self.subscribe(self.user('p'), 'https://fcm.googleapis.com/p')
+        # 18:30 Athens yesterday, as the naive UTC the column holds.
+        row.reminded_at = datetime(2026, 10, 3, 15, 30)
+        self.session.flush()
+        self.assertEqual(self.endpoints_reminded(), ['https://fcm.googleapis.com/p'])
 
     def test_no_daily_crate_no_reminder(self):
         self.subscribe(self.user('p'), 'https://fcm.googleapis.com/p')

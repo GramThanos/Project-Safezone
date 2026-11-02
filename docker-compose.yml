@@ -21,6 +21,12 @@ services:
       # collector (Z, G1, Parallel, Serial), or `keep` to change nothing.
       - GAME_SERVER_MAX_HEAP=auto
       - GAME_SERVER_GC=auto
+      # What a sleeping server's server-list reply changes from the real one:
+      # a suffix on its name, and leaving out (omit) or keeping (keep) its
+      # SteamID. Left out by default: with it, a client's Join asks Steam to
+      # reach a server that is not logged in and fails before its direct join.
+      - WAKE_NAME_SUFFIX=${WAKE_NAME_SUFFIX- (sleeping)}
+      - WAKE_STEAM_ID=${WAKE_STEAM_ID:-omit}
       # Outbound email lives here, not in the backend: this is the only
       # container with egress, so it is the only one that can reach a mail
       # server. Blank SMTP_HOST means messages are logged instead of sent.

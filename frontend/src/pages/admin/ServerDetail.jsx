@@ -328,6 +328,14 @@ function ServerDetail() {
               sleeps when empty: {server.idle_sleep_seconds}s
             </span>
           )}
+          {server.wake_reply_enabled === false && (
+            <span
+              className="text-body-secondary small ms-2"
+              title="A connection that wakes this server is not answered: the player's client times out."
+            >
+              silent wake
+            </span>
+          )}
         </div>
         <div className="btn-group btn-group-sm" role="group">
           <button className="btn btn-success" onClick={() => handleControl('start')}>

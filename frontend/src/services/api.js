@@ -704,6 +704,28 @@ export const api = {
         return handleResponse(response);
       }
     },
+    // Browser push: the reminder's state, the devices, and a test send.
+    push: {
+      overview: async (token, user = '') => {
+        const query = user ? `?user=${encodeURIComponent(user)}` : '';
+        const response = await fetch(`${API_URL}/api/admin/push${query}`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        return handleResponse(response);
+      },
+      // No ids: the signed-in admin's own devices.
+      test: async (token, ids = null) => {
+        const response = await fetch(`${API_URL}/api/admin/push/test`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          },
+          body: JSON.stringify(ids ? { ids } : {})
+        });
+        return handleResponse(response);
+      }
+    },
     reports: {
       getAll: async (token, params = '') => {
         const response = await fetch(`${API_URL}/api/admin/reports${params}`, {

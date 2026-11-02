@@ -45,6 +45,10 @@ class PushSubscription(Base):
     token_version = Column(Integer)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     last_sent_at = Column(DateTime)
+    # When the crate reminder last reached a push service for this device,
+    # delivered or refused. The reminder job's once-a-day guard, per device, so
+    # one that subscribes after the day's first send is still reminded.
+    reminded_at = Column(DateTime)
 
     @staticmethod
     def hash_endpoint(endpoint):

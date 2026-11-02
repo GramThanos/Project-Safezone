@@ -69,14 +69,44 @@ GAME_VERSION_LOG_PATTERN = os.getenv(
     r'(?i)version\D{0,24}?(\d+\.\d+(?:\.\d+){0,2})'
 )
 
-# Wake heuristic for a sleeping server. A Steam client's join is brokered by
-# Steam's network and never reaches the game port as a packet, so the only wake
-# signal is the client's A2S query. WAKE_A2S_THRESHOLD authenticated A2S_INFO
-# queries from one source within WAKE_A2S_WINDOW seconds count as a join attempt.
-# 1 wakes on first contact (a server-list refresh wakes it too); higher waits
-# for the repeated queries a player makes while sitting on the connect screen.
+# Server-list wake for a sleeping server. Clicking Join, a client looks the
+# server up (A2S_INFO on DefaultPort), tries Steam P2P to its SteamID, and a few
+# seconds later sends a direct RakNet join to UDPPort - a capture of a real join
+# shows all three. The direct join is the precise signal; the lookups are the
+# fallback for a client whose join never arrives.
+#
+# With wake replies off: WAKE_A2S_THRESHOLD authenticated A2S_INFO queries from
+# one source within WAKE_A2S_WINDOW seconds wake the server at once.
+#
+# With wake replies on: WAKE_LOOKUP_THRESHOLD lookups (one - a Join click sends
+# one) start the wake, held WAKE_A2S_HOLD seconds after the latest lookup (at
+# most WAKE_A2S_HOLD_MAX after the first) for the direct join, so that join can
+# be answered with the message. Against an awake server it came ~5.5s after
+# the click's lookup; against a sleeping one it waits for the Steam P2P attempt
+# to the (offline) SteamID to give up first, which takes longer - hence 30s.
+# The ceiling is generous because a player may browse for minutes before
+# clicking Join, and a cap counted from the first lookup cut such a join off.
+# No join: it wakes anyway.
 WAKE_A2S_THRESHOLD = int(os.getenv('WAKE_A2S_THRESHOLD', '2'))
 WAKE_A2S_WINDOW = float(os.getenv('WAKE_A2S_WINDOW', '60'))
+WAKE_LOOKUP_THRESHOLD = int(os.getenv('WAKE_LOOKUP_THRESHOLD', '1'))
+WAKE_A2S_HOLD = float(os.getenv('WAKE_A2S_HOLD', '30'))
+WAKE_A2S_HOLD_MAX = float(os.getenv('WAKE_A2S_HOLD_MAX', '300'))
+# What a sleeping server's A2S_INFO changes from the real server's reply: a
+# suffix on the name, and the SteamID left out (`omit`, the default) or kept
+# (`keep`). Clicking Join, a client asks Steam to connect to the SteamID in the
+# reply before it sends its direct join; a sleeping server is not logged in to
+# Steam, so with the SteamID present that step fails at once ("The server failed
+# to respond") and the direct join - the one this listener answers - is never
+# sent. Selecting the server in the list works either way.
+WAKE_NAME_SUFFIX = os.getenv('WAKE_NAME_SUFFIX', ' (sleeping)')
+WAKE_STEAM_ID = os.getenv('WAKE_STEAM_ID', 'omit').strip().lower()
+# When a sleeping server turns a waking join away with its message (see
+# raknet_door.py): `connected` denies as soon as the RakNet handshake is done, so
+# the listener never receives the player's Steam ticket or Login (which carries
+# their password hash); `login` is the fallback for a client that ignores an
+# early denial, answering the ticket and denying on Login instead.
+WAKE_DENY_AT = os.getenv('WAKE_DENY_AT', 'connected').strip().lower()
 # Trace every datagram the sleeping listener sees, with its source address and
 # first bytes. Off by default and meant for diagnosing a server that will not
 # wake: the game port is public, so anything scanning it writes a log line, and

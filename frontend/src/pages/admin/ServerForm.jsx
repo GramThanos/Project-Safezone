@@ -14,9 +14,19 @@ const EMPTY_FORM = {
   ports: '16261, 16262',
   default_state: 'stopped',
   idle_sleep_seconds: '0',
+  wake_reply_enabled: true,
+  wake_message: '',
   timezone: '',
   is_primary: false
 };
+
+// What a player is told when their join wakes the server. Mirrors the
+// game-server's default and its `{eta}` wording (raknet_door.py), so the
+// preview below shows what the connect screen will.
+const DEFAULT_WAKE_MESSAGE = 'Server is waking up - reconnect in {eta}.';
+const WAKE_MESSAGE_MAX = 200;
+const previewWakeMessage = (text) =>
+  (text.trim() || DEFAULT_WAKE_MESSAGE).replaceAll('{eta}', 'about 2 minutes');
 
 const formFor = (server) => (server ? {
   name: server.name,
@@ -25,6 +35,8 @@ const formFor = (server) => (server ? {
   ports: Array.isArray(server.ports) ? server.ports.join(', ') : '',
   default_state: server.default_state || 'stopped',
   idle_sleep_seconds: String(server.idle_sleep_seconds ?? 0),
+  wake_reply_enabled: server.wake_reply_enabled !== false,
+  wake_message: server.wake_message || '',
   timezone: server.timezone || '',
   is_primary: !!server.is_primary
 } : EMPTY_FORM);
@@ -67,6 +79,18 @@ function ServerForm({ server, onClose, onSaved }) {
       return;
     }
 
+    // Same rules as the API: the client splits the text on "##", and it is
+    // shown on one connect screen, so no control characters either.
+    const wakeMessage = form.wake_message.trim();
+    if (wakeMessage.length > WAKE_MESSAGE_MAX) {
+      setError(`The wake message must be at most ${WAKE_MESSAGE_MAX} characters`);
+      return;
+    }
+    if (wakeMessage.includes('##') || /[\u0000-\u001f\u007f]/.test(wakeMessage)) {
+      setError('The wake message may not contain "##" or control characters');
+      return;
+    }
+
     // The name is fixed after creation, so it is never sent on update.
     const payload = {
       hostname: form.hostname.trim(),
@@ -74,6 +98,8 @@ function ServerForm({ server, onClose, onSaved }) {
       ports,
       default_state: form.default_state,
       idle_sleep_seconds: idleSleep,
+      wake_reply_enabled: form.wake_reply_enabled,
+      wake_message: wakeMessage || null,
       timezone: form.timezone.trim(),
       is_primary: form.is_primary
     };
@@ -159,7 +185,7 @@ function ServerForm({ server, onClose, onSaved }) {
                     value={form.ports}
                     onChange={(e) => setForm({ ...form, ports: e.target.value })}
                   />
-                  <div className="form-text">The first port is used as the connection port.</div>
+                  <div className="form-text">The game's DefaultPort, then its UDPPort - passed to it at launch, and what a sleeping server listens on.</div>
                 </div>
                 <div className="col-md-4">
                   <label className="form-label text-body-secondary">Default state</label>
@@ -197,6 +223,54 @@ function ServerForm({ server, onClose, onSaved }) {
                   somebody stops it. Minimum 120 seconds, because the player list
                   is only refreshed every 30.
                 </div>
+              </div>
+
+              <div className="mt-3">
+                <div className="form-check form-switch">
+                  <input
+                    className="form-check-input"
+                    type="checkbox"
+                    id="wake-reply-enabled"
+                    checked={form.wake_reply_enabled}
+                    onChange={(e) => setForm({ ...form, wake_reply_enabled: e.target.checked })}
+                  />
+                  <label className="form-check-label" htmlFor="wake-reply-enabled">
+                    Tell players the server is waking up
+                  </label>
+                </div>
+                <div className="form-text">
+                  When a connection wakes a sleeping server, the player is turned
+                  away with this message instead of a timeout, and the server
+                  starts. Retries while it boots still get no answer. While this
+                  is on, only a connection wakes the server, not browsing the
+                  server list; turn it off if players who join through Steam
+                  can't wake it.
+                </div>
+                {form.wake_reply_enabled && (
+                  <>
+                    <input
+                      type="text"
+                      className="form-control mt-2"
+                      maxLength={WAKE_MESSAGE_MAX}
+                      placeholder={DEFAULT_WAKE_MESSAGE}
+                      value={form.wake_message}
+                      onChange={(e) => setForm({ ...form, wake_message: e.target.value })}
+                    />
+                    <div className="form-text">
+                      Blank uses the default. <code>{'{eta}'}</code> becomes how
+                      long the last boot took, e.g. “about 2 minutes”.
+                    </div>
+                    <div className="mt-2 p-2 rounded bg-body-tertiary small">
+                      <div className="text-body-secondary mb-1">The player sees:</div>
+                      <div className="font-monospace text-body-secondary">UI_OnConnectFailed_</div>
+                      <div className="font-monospace">{previewWakeMessage(form.wake_message)}</div>
+                      <div className="form-text mt-1">
+                        The game can only show its own translated messages, so free
+                        text comes with that technical first line.
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="mt-3">

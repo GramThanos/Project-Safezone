@@ -23,6 +23,14 @@ can be shared is shared. The backend sends the whole list in one call; the
 VAPID token is signed once per push service rather than once per device; and
 each push service gets a few kept-alive HTTPS connections that its devices are
 sent down in turn, so a thousand reminders cost a handful of TLS handshakes.
+Tokens are also kept between calls until shortly before they expire, so a job
+that runs every few minutes signs once per push service per twelve hours.
+
+**A refusal says why.** A push service's error reply carries a short reason
+(Apple's `{"reason": "BadJwtToken"}`, FCM's text). It is logged and handed back
+trimmed, because a bare "403" is how a contact address Apple refuses looked
+like a reminder that simply never arrived. Only the allowlisted vendors' replies
+are ever read, so this is no window onto arbitrary hosts.
 
 stdlib `http.client` rather than `urllib`, because `urllib` cannot keep a
 connection alive between requests.
@@ -62,9 +70,18 @@ TOKEN_LIFETIME = 12 * 3600
 MAX_TTL = 28 * 86400
 # The Topic header: at most 32 characters of the URL-safe base64 alphabet.
 TOPIC_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
+# How much of a push service's error reply is kept.
+REASON_LIMIT = 200
+# Contact hosts Apple refuses (403 BadJwtToken): it wants an address that could
+# reach somebody, and a name only this network knows cannot.
+LOCAL_SUFFIXES = ('.local', '.localhost', '.localdomain', '.internal', '.lan',
+                  '.home.arpa', '.test', '.invalid', '.example')
 
 _key = None
 _key_lock = threading.Lock()
+# (audience, subject, public key) -> (token, expires_at); see `cached_vapid_token`.
+_tokens = {}
+_tokens_lock = threading.Lock()
 
 
 def _log(message):
@@ -136,13 +153,40 @@ def public_key():
     return _b64(point)
 
 
+def subject_host(subject):
+    """The host of a `mailto:` or `https:` contact, lowercased, or ''."""
+    if not isinstance(subject, str):
+        return ''
+    if subject.startswith('mailto:'):
+        return subject[len('mailto:'):].rpartition('@')[2].strip().lower()
+    try:
+        return (urllib.parse.urlsplit(subject).hostname or '').lower()
+    except ValueError:
+        return ''
+
+
+def is_local_subject(subject):
+    """Whether a contact names a host only this network knows.
+
+    Apple's push service refuses a token carrying one (403 BadJwtToken), which
+    shows up as every iPhone and Mac failing while Android and desktop work.
+    """
+    host = subject_host(subject)
+    if not host or '.' not in host or host.endswith(LOCAL_SUFFIXES):
+        return True
+    # A bare address, v4 or v6, is not a contact either.
+    return ':' in host or bool(re.fullmatch(r'[0-9.]+', host))
+
+
 def subject_or_default(subject):
     """The VAPID contact: the caller's if usable, else this container's.
 
     Push services want a way to reach whoever is sending, as a `mailto:` or an
-    `https:` URL, and Apple refuses a token without one.
+    `https:` URL, and Apple refuses a token without one - or with one on a
+    local name, so the caller's is passed over for that too.
     """
-    if isinstance(subject, str) and subject.startswith(('mailto:', 'https://')) and len(subject) <= 255:
+    if (isinstance(subject, str) and subject.startswith(('mailto:', 'https://'))
+            and ' ' not in subject and len(subject) <= 255 and not is_local_subject(subject)):
         return subject
     return config.PUSH_SUBJECT
 
@@ -158,6 +202,36 @@ def vapid_token(audience, subject, now=None):
     # JWS wants the raw 64-byte r||s, not the DER that `sign` produces.
     r, s = decode_dss_signature(der)
     return f'{header}.{claims}.{_b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))}'
+
+
+def cached_vapid_token(audience, subject):
+    """`vapid_token`, reused until an hour before it expires.
+
+    Keyed on the public key as well, so a replaced key never reuses a token
+    signed with the old one.
+    """
+    now = time.time()
+    cache_key = (audience, subject, public_key())
+    with _tokens_lock:
+        cached = _tokens.get(cache_key)
+        if cached and cached[1] - 3600 > now:
+            return cached[0]
+    token = vapid_token(audience, subject, now=now)
+    with _tokens_lock:
+        _tokens[cache_key] = (token, now + TOKEN_LIFETIME)
+    return token
+
+
+def _reason(body):
+    """A push service's error reply, cut to a line worth logging."""
+    text = (body or b'').decode('utf-8', 'replace').strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict) and isinstance(parsed.get('reason'), str):
+            text = parsed['reason']
+    except ValueError:
+        pass
+    return ' '.join(text.split())[:REASON_LIMIT] or None
 
 
 def _outcome(status):
@@ -178,7 +252,7 @@ def _send_lane(host, headers, items):
     out = []
     conn = None
     for index, path in items:
-        result, status = 'failed', None
+        result, status, reason = 'failed', None, None
         # A kept-alive connection the service has since closed fails on first
         # use; one fresh connection is worth trying before calling it failed.
         for _attempt in range(2):
@@ -187,31 +261,36 @@ def _send_lane(host, headers, items):
                     conn = http.client.HTTPSConnection(host, 443, timeout=config.PUSH_TIMEOUT)
                 conn.request('POST', path, body=b'', headers=headers)
                 response = conn.getresponse()
-                response.read()  # drained, so the connection can carry the next one
+                body = response.read()  # drained, so the connection can carry the next one
                 status = response.status
                 result = _outcome(status)
+                if result != 'ok':
+                    reason = _reason(body) or getattr(response, 'reason', None)
                 if response.will_close:
                     conn.close()
                     conn = None
                 break
-            except (http.client.HTTPException, OSError):
+            except (http.client.HTTPException, OSError) as e:
+                reason = f'{type(e).__name__}: {e}'[:REASON_LIMIT]
                 if conn is not None:
                     conn.close()
                     conn = None
-        out.append((index, result, status))
+        out.append((index, result, status, reason))
     if conn is not None:
         conn.close()
     return out
 
 
 def send_many(endpoints, ttl=86400, topic=None, urgency='normal', subject=None):
-    """Push to every endpoint. Returns ``[{'result', 'status'}]`` in the same order.
+    """Push to every endpoint. Returns ``[{'result', 'status', 'reason'}]`` in order.
 
     ``result`` is ``ok``, ``gone`` (the subscription is dead - delete it),
     ``invalid`` (not a push service we send to - delete it), or ``failed``
-    (try again another day). Never raises for a single device.
+    (try again another day); ``reason`` is the push service's word on anything
+    but ``ok``. Never raises for a single device.
     """
-    results = [{'result': 'invalid', 'status': None} for _ in endpoints]
+    results = [{'result': 'invalid', 'status': None, 'reason': 'not a browser push service'}
+               for _ in endpoints]
 
     by_host = {}
     for index, url in enumerate(endpoints):
@@ -231,7 +310,7 @@ def send_many(endpoints, ttl=86400, topic=None, urgency='normal', subject=None):
     for host, items in by_host.items():
         headers = {
             # One token per push service, shared by all of its devices.
-            'Authorization': f'vapid t={vapid_token(f"https://{host}", subject)}, k={key}',
+            'Authorization': f'vapid t={cached_vapid_token(f"https://{host}", subject)}, k={key}',
             'TTL': str(ttl),
             'Urgency': urgency if urgency in ('very-low', 'low', 'normal', 'high') else 'normal',
             'Content-Length': '0',
@@ -247,9 +326,24 @@ def send_many(endpoints, ttl=86400, topic=None, urgency='normal', subject=None):
 
     with ThreadPoolExecutor(max_workers=min(len(lanes), config.PUSH_MAX_WORKERS)) as pool:
         for lane_results in pool.map(lambda lane: _send_lane(*lane), lanes):
-            for index, result, status in lane_results:
-                results[index] = {'result': result, 'status': status}
+            for index, result, status, reason in lane_results:
+                results[index] = {'result': result, 'status': status, 'reason': reason}
 
     sent = sum(1 for r in results if r['result'] == 'ok')
     _log(f"Sent {sent} of {len(endpoints)} push(es) over {len(lanes)} connection(s)")
+    # Grouped, so a contact Apple refuses is one line rather than a thousand.
+    refusals = {}
+    for url, r in zip(endpoints, results):
+        if r['result'] != 'ok':
+            try:
+                host = urllib.parse.urlsplit(url.strip()).hostname or '?'
+            except (AttributeError, ValueError):
+                host = '?'
+            key = (host, r['status'], r['reason'])
+            refusals[key] = refusals.get(key, 0) + 1
+    for (host, status, reason), count in refusals.items():
+        _log(f"  {count} x {host}: {status or 'no answer'} {reason or ''}".rstrip())
+    if is_local_subject(subject):
+        _log(f"Contact {subject!r} is a local address, which Apple refuses: set the "
+             "site's https address in Settings, or PUSH_SUBJECT.")
     return results

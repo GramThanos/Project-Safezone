@@ -88,6 +88,10 @@ def update(server_id, data=None):
             server.default_state = data['default_state']
         if 'idle_sleep_seconds' in data:
             server.idle_sleep_seconds = data['idle_sleep_seconds']
+        if 'wake_reply_enabled' in data:
+            server.wake_reply_enabled = bool(data['wake_reply_enabled'])
+        if 'wake_message' in data:
+            server.wake_message = data['wake_message']
         if 'timezone' in data:
             server.timezone = data['timezone']
         if 'is_primary' in data:
@@ -113,6 +117,8 @@ def create(data=None):
             ports=data.get('ports', [16261, 16262]),
             default_state=data.get('default_state', 'stopped'),
             idle_sleep_seconds=data.get('idle_sleep_seconds', 0),
+            wake_reply_enabled=bool(data.get('wake_reply_enabled', True)),
+            wake_message=data.get('wake_message'),
             timezone=data.get('timezone'),
             is_primary=bool(data.get('is_primary'))
         )

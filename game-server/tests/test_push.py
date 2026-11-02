@@ -139,6 +139,44 @@ class TestSubject(unittest.TestCase):
         for value in (None, '', 'http://localhost:8080', 'javascript:alert(1)', 42):
             self.assertEqual(push.subject_or_default(value), config.PUSH_SUBJECT, msg=repr(value))
 
+    def test_local_contacts_are_passed_over(self):
+        # Apple answers 403 BadJwtToken to every one of these.
+        for value in ('mailto:admin@localhost', 'https://localhost', 'https://pz.local',
+                      'mailto:ops@nas.lan', 'https://192.168.1.10', 'https://[::1]',
+                      'mailto: <me@example.org>', 'mailto:me@host'):
+            self.assertEqual(push.subject_or_default(value), config.PUSH_SUBJECT, msg=value)
+
+    def test_is_local_subject(self):
+        self.assertTrue(push.is_local_subject('mailto:admin@localhost'))
+        self.assertTrue(push.is_local_subject('https://game.localhost'))
+        self.assertFalse(push.is_local_subject('mailto:ops@play.example.com'))
+        self.assertFalse(push.is_local_subject('https://play.example.com/'))
+
+
+class TestTokenCache(KeyFileTestCase):
+    def test_reused_per_service_and_contact(self):
+        push._tokens.clear()
+        first = push.cached_vapid_token('https://fcm.googleapis.com', 'mailto:a@b.c')
+        self.assertEqual(push.cached_vapid_token('https://fcm.googleapis.com', 'mailto:a@b.c'), first)
+        self.assertNotEqual(push.cached_vapid_token('https://web.push.apple.com', 'mailto:a@b.c'), first)
+
+    def test_renewed_before_it_expires(self):
+        push._tokens.clear()
+        first = push.cached_vapid_token('https://fcm.googleapis.com', 'mailto:a@b.c')
+        later = push.time.time() + push.TOKEN_LIFETIME - 1800
+        with mock.patch.object(push.time, 'time', return_value=later):
+            self.assertNotEqual(push.cached_vapid_token('https://fcm.googleapis.com', 'mailto:a@b.c'), first)
+
+
+class TestReason(unittest.TestCase):
+    def test_apple_json_reason(self):
+        self.assertEqual(push._reason(b'{"reason":"BadJwtToken"}'), 'BadJwtToken')
+
+    def test_text_is_trimmed_to_one_line(self):
+        self.assertEqual(push._reason(b'  invalid\n  token  '), 'invalid token')
+        self.assertEqual(len(push._reason(b'x' * 5000)), push.REASON_LIMIT)
+        self.assertIsNone(push._reason(b''))
+
 
 class TestSendMany(KeyFileTestCase):
     def test_refused_endpoints_are_reported_without_any_connection(self):
@@ -156,7 +194,7 @@ class TestSendMany(KeyFileTestCase):
                 self.will_close = False
 
             def read(self):
-                return b''
+                return b'' if self.status < 300 else b'{"reason":"TooManyRequests"}'
 
         class FakeConnection:
             opened = []
@@ -190,6 +228,8 @@ class TestSendMany(KeyFileTestCase):
 
         self.assertEqual([r['result'] for r in results],
                          ['ok', 'invalid', 'gone', 'failed', 'gone'])
+        self.assertIsNone(results[0]['reason'])
+        self.assertEqual(results[3]['reason'], 'TooManyRequests')
         # Three Google devices down one connection, one Mozilla device down another.
         self.assertEqual(sorted(FakeConnection.opened),
                          ['fcm.googleapis.com', 'updates.push.services.mozilla.com'])

@@ -73,6 +73,7 @@ const AdminLegalPages = page(() => import('./pages/admin/LegalPages'));
 const AdminAudit = page(() => import('./pages/admin/Audit'));
 const AdminSettings = page(() => import('./pages/admin/Settings'));
 const AdminJobs = page(() => import('./pages/admin/Jobs'));
+const AdminPush = page(() => import('./pages/admin/Push'));
 const AdminReports = page(() => import('./pages/admin/Reports'));
 const AdminInvitations = page(() => import('./pages/admin/Invitations'));
 const AdminAlerts = page(() => import('./pages/admin/Alerts'));
@@ -187,6 +188,7 @@ function App() {
 									<Route path="invitations" element={<AdminInvitations />} />
 									<Route path="reports" element={<AdminReports />} />
 									<Route path="jobs" element={<AdminJobs />} />
+									<Route path="push" element={<AdminPush />} />
 									<Route path="alerts" element={<AdminAlerts />} />
 									<Route path="settings" element={<AdminSettings />} />
 								</Route>

@@ -4,11 +4,13 @@ import time
 import socket
 import datetime
 import threading
+import traceback
 import subprocess
 import select
 import json
 import hashlib
 import hmac
+import zlib
 import re
 import secrets
 import struct
@@ -21,6 +23,8 @@ import database
 import roster
 import servers
 import events
+import a2s
+import raknet_door
 import server_config
 
 # Paths this manager touches or could touch, observed from a real install.
@@ -95,6 +99,23 @@ class GameManager:
         # for the repeated queries a client makes while a player sits on the
         # connect screen. A false wake costs one boot that idle-sleep undoes; a
         # missed wake is a player who cannot get in, so this is biased low.
+        # Wake replies. With them on, a join that wakes the server is answered
+        # rather than left hanging: the listener plays the RakNet handshake and
+        # turns the player away with `wake_message` (see raknet_door.py), then
+        # wakes. Set from the server's row and changed live by
+        # set_wake_reply, like the idle timeout.
+        self.wake_reply_enabled = True
+        self.wake_message = None
+        # How long the listener may keep the ports after a join, so the denial
+        # can be delivered before the game is launched onto them.
+        self.wake_reply_grace = 3.0
+        # With wake replies on, how long a server-list wake waits for the join
+        # request that usually follows a lookup, so the join gets the message.
+        self.wake_a2s_hold = config.WAKE_A2S_HOLD
+        self.wake_a2s_hold_max = config.WAKE_A2S_HOLD_MAX
+        # Lookups (bare A2S_INFO) a source must send to wake the server while
+        # wake replies are on. 1: a Join click sends a single one.
+        self.wake_lookup_threshold = config.WAKE_LOOKUP_THRESHOLD
         self.wake_a2s_threshold = config.WAKE_A2S_THRESHOLD
         self.wake_a2s_window = config.WAKE_A2S_WINDOW
         # Sources seen inside the window, pruned when the map grows rather than on
@@ -143,6 +164,9 @@ class GameManager:
         # Whether the game version has been captured from the current launch's
         # boot log yet. Reset on every launch so a game update is re-captured.
         self._version_captured = False
+        # Tries at learning the running server's own A2S_INFO this launch;
+        # see _maybe_learn_server_info. INFO_LEARN_DONE once it has worked.
+        self._info_learn_attempts = 0
 
         self.game_server_quit_timeout = 60
         self.running_healthcheck_timeout = 5
@@ -297,6 +321,41 @@ class GameManager:
         self.idle_sleep_seconds = seconds
         self._idle_since = None
 
+    def set_wake_reply(self, enabled, message):
+        """Apply a server's wake-reply settings to a live manager.
+
+        Read by the listener when a join arrives, so a change applies to the
+        next player without rebuilding anything.
+        """
+        enabled = bool(enabled)
+        if (enabled, message) == (self.wake_reply_enabled, self.wake_message):
+            return
+        self.log(f"Wake replies {'on' if enabled else 'off'}"
+                 + (f", message {message!r}" if enabled and message else ""))
+        self.wake_reply_enabled = enabled
+        self.wake_message = message
+
+    def _boot_time_key(self):
+        return f"server:{self.server_id}:boot_seconds"
+
+    def _record_boot_time(self):
+        """Remember how long this launch took to become joinable.
+
+        It is what the wake message promises the next player ("about two
+        minutes"), so it is kept with no expiry and replaced by every boot.
+        """
+        if not self._last_start_at:
+            return
+        seconds = int(time.monotonic() - self._last_start_at)
+        if seconds > 0:
+            cache.set_value(self._boot_time_key(), str(seconds))
+
+    def _last_boot_seconds(self):
+        try:
+            return int(cache.get_value(self._boot_time_key()) or 0) or None
+        except (TypeError, ValueError):
+            return None
+
     def _reconcile_initializing(self, game_alive):
         """One reconcile pass for the first-boot provisioning state.
 
@@ -422,6 +481,13 @@ class GameManager:
         # TTL well above the reconcile interval so the key survives between loops
         # but expires if this manager dies.
         cache.set_value(f"server:{self.server_id}:state", actual, ttl=30)
+        # Every change of what the panel shows, with what was asked for: a
+        # server that will not wake is often one that is not actually asleep
+        # (still "initializing", "failed" on a port it cannot bind, held).
+        if actual != getattr(self, '_logged_state', None):
+            self._logged_state = actual
+            self.log(f"Live state is now '{actual}' (desired '{self.state}', "
+                     f"listener {'up' if self._is_onwake_running() else 'down'}).")
 
         # "restarting" and "booting" are transients the UI shows but subscribers
         # are not paged for: skip the event and leave _published_state on the
@@ -531,6 +597,8 @@ class GameManager:
                         # like a rush of players.
                         if self._roster_ready:
                             self._report_roster_change(self.online_players, parsed)
+                        else:
+                            self._record_boot_time()
                         self.online_players = parsed
                         # The server answered `players`, so it is genuinely up:
                         # an empty roster from here on is idleness, not a world
@@ -564,6 +632,8 @@ class GameManager:
         with self.resource_lock:
             if start:
                 if not self._is_onwake_running() and not self._is_game_server_running():
+                    self.log(f"Starting On-Wake listener on {self.server_ports} "
+                             f"(wake replies {'on' if self.wake_reply_enabled else 'off'}).")
                     self._onwake_stop_event.clear()
                     self.onwake_thread = threading.Thread(target=self._onwake_worker, daemon=True)
                     self.onwake_thread.start()
@@ -602,27 +672,28 @@ class GameManager:
         """Returns True for any Steam A2S query or a RakNet Unconnected Ping."""
         is_a2s = (data.startswith(self.A2S_HEADER) and len(data) >= 5
                   and data[4] in self.A2S_QUERY_TYPES)
+        # Unconnected ping: id + 8-byte client time + magic (+ client GUID).
         is_raknet = len(data) >= 25 and data[0] in (
             self.RAKNET_ID_UNCONNECTED_PING,
             self.RAKNET_ID_UNCONNECTED_PING_OPEN,
-        )
+        ) and data[9:25] == self.RAKNET_MAGIC
         return is_a2s or is_raknet
 
     def _player_trying_to_connect(self, data: bytes) -> bool:
         """Detects explicit RakNet join attempts (OPEN_CONNECTION_REQUEST_1).
 
-        This is the direct-IP / non-Steam path, where the join really is a UDP
-        packet on the game port. Steam clients never reach here (their join goes
-        over Steam's network); those are handled by the A2S-intent heuristic.
+        The first packet of a join, on the game port, matched on its whole
+        shape - see raknet_door.is_open_connection_request.
         """
-        return len(data) >= 18 and data[0] == self.RAKNET_ID_OPEN_CONNECTION_REQUEST_1
+        return raknet_door.is_open_connection_request(data)
 
-    def _note_a2s_intent(self, ip: str) -> bool:
-        """Record an authenticated A2S_INFO from ``ip``; True once it wants in.
+    def _note_a2s_intent(self, ip: str, threshold=None) -> bool:
+        """Record an A2S_INFO from ``ip``; True once it wants in.
 
         Keyed by source address so one client's repeated queries accumulate while
         a sweep touching many addresses once never does. Returns True when the
-        source has reached ``wake_a2s_threshold`` hits inside ``wake_a2s_window``.
+        source has reached ``threshold`` (default ``wake_a2s_threshold``) hits
+        inside ``wake_a2s_window``.
         """
         now = time.monotonic()
         cutoff = now - self.wake_a2s_window
@@ -641,9 +712,14 @@ class GameManager:
         recent = [t for t in hits.get(ip, ()) if t > cutoff]
         recent.append(now)
         hits[ip] = recent
-        return len(recent) >= self.wake_a2s_threshold
+        return len(recent) >= (threshold or self.wake_a2s_threshold)
 
-    STEAM_APP_ID = 380870  # Project Zomboid dedicated server AppID
+    # The app id a Project Zomboid server reports in its A2S_INFO: the game's,
+    # 108600 - the dedicated server's own steam_appid.txt says so - not 380870,
+    # which is only what SteamCMD downloads the server files as. A client
+    # looking a server up before joining drops a reply that names another app,
+    # so advertising 380870 meant no join was ever sent to a sleeping server.
+    GAME_APP_ID = 108600
 
     # A dotted version token: 42, 42.20, 42.20.4, 42.20.4.1 all match. Anchored
     # to a non-digit boundary so a build id (24775771) is not mistaken for one.
@@ -700,6 +776,104 @@ class GameManager:
             self.log(f"[version] captured {version} but could not persist it "
                      f"to {config.GAME_VERSION_CACHE_FILE}: {e}")
 
+    INFO_LEARN_DONE = -1
+    INFO_LEARN_MAX_ATTEMPTS = 5
+
+    def _server_info_path(self):
+        return os.path.join(config.ZOMBOID_DATA_DIR, f".a2s_info_{self.server_name}.json")
+
+    def _maybe_learn_server_info(self):
+        """Ask the running server for its own A2S_INFO and A2S_RULES, once per launch.
+
+        Which of their fields a Project Zomboid client needs before it sends a
+        join is not documented - a reply built from guesses was answered with
+        a lookup and then silence. So the real replies are kept (on the data
+        volume, beside the captured version) and replayed while the server
+        sleeps. Only once the server is joinable: before that, Steam may not be
+        answering queries yet. Each pass is a couple of short loopback queries.
+        """
+        if self._info_learn_attempts == self.INFO_LEARN_DONE or not self._roster_ready:
+            return
+        if self._info_learn_attempts >= self.INFO_LEARN_MAX_ATTEMPTS:
+            return
+        self._info_learn_attempts += 1
+        for port in self.server_ports or ():
+            reply = a2s.query_info('127.0.0.1', int(port), timeout=1.0)
+            if not reply:
+                continue
+            try:
+                info = a2s.parse_info(reply)
+            except ValueError as e:
+                self.log(f"[server-info] :{port} answered with something unreadable: {e}")
+                continue
+            info['query_port'] = int(port)
+            rules = None
+            rules_reply = a2s.query_rules('127.0.0.1', int(port), timeout=1.0)
+            if rules_reply:
+                try:
+                    rules = a2s.parse_rules(rules_reply)
+                except ValueError as e:
+                    self.log(f"[server-info] :{port} rules were unreadable: {e}")
+            self._info_learn_attempts = self.INFO_LEARN_DONE
+            self.log(f"[server-info] learned from :{port}: {a2s.describe(info)}")
+            self.log(f"[server-info] learned rules: {rules!r}")
+            try:
+                with open(self._server_info_path(), 'w', encoding='utf-8') as handle:
+                    json.dump({'info': info, 'rules': rules}, handle)
+            except OSError as e:
+                self.log(f"[server-info] could not save it: {e}")
+            return
+        if self._info_learn_attempts >= self.INFO_LEARN_MAX_ATTEMPTS:
+            self.log(f"[server-info] no A2S_INFO answer on any of {self.server_ports} "
+                     f"after {self._info_learn_attempts} tries; the sleeping server "
+                     f"will keep advertising its own built-in info.")
+
+    def _load_server_info(self):
+        """``(info, rules)`` learned from the last launch; either may be None."""
+        try:
+            with open(self._server_info_path(), 'r', encoding='utf-8') as handle:
+                saved = json.load(handle)
+        except FileNotFoundError:
+            return None, None
+        except (OSError, ValueError) as e:
+            self.log(f"[server-info] could not read the learned info: {e}")
+            return None, None
+        if not isinstance(saved, dict):
+            return None, None
+        # The first version of this file held the info alone.
+        info = saved.get('info') if 'info' in saved else saved
+        rules = saved.get('rules') if 'info' in saved else None
+        if not isinstance(info, dict) or info.get('name') is None:
+            info = None
+        if not (isinstance(rules, list) and all(
+                isinstance(r, list) and len(r) == 2 for r in rules)):
+            rules = None
+        return info, rules
+
+    def _read_ini(self):
+        """The server's INI as ``{key: value}``, live keys only; {} if unreadable.
+
+        Read for what the game itself tells Steam - name, map, player limit,
+        password, Open/Public/PVP and the mod list - so the built-in reply says
+        what the real server would.
+        """
+        path = server_config.path_for(self.server_name)
+        values = {}
+        try:
+            with open(path, 'r', encoding='utf-8', errors='replace') as handle:
+                for line in handle:
+                    match = server_config.RAW_LINE_RE.match(line.rstrip('\n'))
+                    if match and not match.group(2):
+                        values[match.group(3)] = match.group(4)
+        except (OSError, TypeError):
+            pass
+        return values
+
+    @staticmethod
+    def _ini_true(values, key, default=False):
+        raw = values.get(key)
+        return default if raw is None else raw.strip().lower() == 'true'
+
     def _resolve_game_version(self) -> str:
         """The game version to advertise while sleeping.
 
@@ -728,31 +902,134 @@ class GameManager:
         return config.GAME_VERSION_FALLBACK
 
     def _build_a2s_info_response(self) -> bytes:
-        """Constructs an A2S_INFO payload reporting 0 active players."""
-        payload = bytearray(self.A2S_HEADER + b"I")
-        payload.append(17)  # Protocol version
-        payload.extend(self._emu_server_name.encode("utf-8") + b"\x00")
-        payload.extend(b"Muldraugh, KY\x00")  # Map name
-        payload.extend(b"projectzomboid\x00")  # Folder
-        payload.extend(b"Project Zomboid\x00")  # Game
-        # The 16-bit AppID field only holds the low word; the full AppID goes in
-        # the 64-bit GameID field below (Extra Data Flag 0x01).
-        payload.extend(struct.pack("<H", self.STEAM_APP_ID & 0xFFFF))  # Steam AppID
-        payload.append(0)  # Current players
-        payload.append(self._emu_max_players)  # Max players
-        payload.append(0)  # Bots
-        payload.append(ord("d"))  # Server type (Dedicated)
-        payload.append(ord("l"))  # OS (Linux = 'l', Windows = 'w')
-        payload.append(0)  # Password required (0 = No)
-        payload.append(1)  # VAC enabled
-        # Version string (null-terminated). REQUIRED by the A2S_INFO layout and
-        # sits between the VAC byte and the Extra Data Flag - omitting it shifts
-        # every following byte, so the client reads the EDF/GameID as the version
-        # string and rejects the packet (ping -1, no player count).
-        payload.extend(self._emu_version.encode("utf-8") + b"\x00")
-        payload.append(0x01)  # Extra Data Flag: GameID present
-        payload.extend(struct.pack("<Q", self.STEAM_APP_ID))  # 64-bit GameID
-        return bytes(payload)
+        """Constructs an A2S_INFO payload reporting 0 active players.
+
+        The real server's own reply, learned while it last ran, when there is
+        one: every field the client might rely on stays exactly as the game
+        set it, and only the player count and the name change. The built-in
+        reply below is the fallback until a launch has been seen.
+        """
+        learned = getattr(self, '_emu_info', None)
+        if learned:
+            info = {k: v for k, v in learned.items() if k != 'query_port'}
+            info['players'] = 0
+            info['bots'] = 0
+            return a2s.build_info(self._as_sleeping(info))
+
+        # Built-in: the real server's reply, field for field, as a capture of
+        # a build 42 server shows it, with values from the server's INI.
+        return a2s.build_info(self._as_sleeping({
+            'protocol': 17,
+            'name': self._emu_server_name,
+            'map': getattr(self, '_emu_map', 'Muldraugh, KY'),
+            'folder': 'zomboid',            # SetProduct / SetModDir
+            'game': 'Project Zomboid',      # SetGameDescription
+            # 0 in the real reply: the app id does not fit 16 bits, and the
+            # client reads the full one from the GameID below.
+            'app_id': 0,
+            'players': 0,
+            'max_players': self._emu_max_players,
+            'bots': 0,
+            'server_type': ord('d'),
+            'environment': ord('l'),
+            'visibility': 1 if getattr(self, '_emu_password', False) else 0,
+            'vac': 1,
+            # Not the game version: Steam's version field carries what the game
+            # passes to SteamGameServer.Init, Core.steamServerVersion, which is
+            # always "1.0.0.0". The game version is the `version` rule.
+            'version': self.STEAM_SERVER_VERSION,
+            # Port, SteamID, keywords and GameID - the real reply's 0xB1.
+            'edf': a2s.EDF_PORT | a2s.EDF_KEYWORDS | a2s.EDF_STEAM_ID | a2s.EDF_GAME_ID,
+            # The DefaultPort, as the real server advertises it. The client
+            # joins on the port after it (UDPPort, 16262); advertising 16262
+            # here sent the join to 16263, where nothing listens.
+            'port': self._emu_game_port,
+            # Joining, the client first tries Steam P2P to this SteamID, then a
+            # direct RakNet join a few seconds later (the capture shows both).
+            # The real one is only known once learned; until then a stand-in of
+            # the same kind (an anonymous game server's) - it cannot connect,
+            # which is exactly what makes the client fall back to the join
+            # this listener answers.
+            'steam_id': self._emu_steam_id,
+            'keywords': getattr(self, '_emu_tags', ''),
+            'game_id': self.GAME_APP_ID,
+        }))
+
+    @staticmethod
+    def _as_sleeping(info):
+        """The two changes a sleeping reply may make, each switchable.
+
+        Both are differences from the real server's reply, so each can be
+        turned off on its own (WAKE_NAME_SUFFIX, WAKE_STEAM_ID) when a client
+        turns out to reject a sleeping reply the real one would not.
+        """
+        info = dict(info)
+        info['name'] = f"{info.get('name', '')}{config.WAKE_NAME_SUFFIX}"
+        if config.WAKE_STEAM_ID == 'omit':
+            info['edf'] = int(info.get('edf', 0)) & ~a2s.EDF_STEAM_ID
+            info.pop('steam_id', None)
+        return info
+
+    # What the game passes to SteamGameServer.Init as the version: Core's
+    # steamServerVersion, set once to this and never changed.
+    STEAM_SERVER_VERSION = '1.0.0.0'
+
+    @property
+    def _emu_steam_id(self):
+        learned = getattr(self, '_emu_learned_steam_id', None)
+        if learned:
+            return learned
+        # Universe 1, account type 4 (anonymous game server), instance 0, an
+        # account number fixed per server so every reply agrees.
+        account = zlib.crc32(self.server_name.encode('utf-8')) & 0xFFFFFFFF
+        return (1 << 56) | (4 << 52) | account
+
+    def _version_number(self):
+        """The game version as Core.getVersionNumber gives it: major.minor."""
+        parts = str(getattr(self, '_emu_version', '') or '').split('.')
+        return '.'.join(parts[:2]) if parts and parts[0] else ''
+
+    def _builtin_tags(self, ini):
+        """The game tags setupSteamGameServer sets, from the same options.
+
+        e.g. "hidden;vanilla;VERSION:42.21", exactly as a real server's.
+        """
+        tags = '' if self._ini_true(ini, 'Public') else 'hidden'
+        tags += ';modded' if (ini.get('Mods') or '').strip() else ';vanilla'
+        if not self._ini_true(ini, 'Open', default=True):
+            tags += ';closed'
+        if self._ini_true(ini, 'PVP', default=True):
+            tags += ';pvp'
+        return f"{tags};VERSION:{self._version_number()}"
+
+    def _builtin_rules(self, ini):
+        """The rules setupSteamGameServer sets, in the order Steam sends them.
+
+        Alphabetical, all eight always present, as in a real server's reply.
+        `lastWipe` is the world's wipe time, which the manager does not know;
+        "0" is what a server reports for a world never wiped.
+        """
+        flag = lambda key, default: '1' if self._ini_true(ini, key, default) else '0'
+        mods = [m for m in (ini.get('Mods') or '').split(';') if m.strip()]
+        return [
+            ['description', ini.get('PublicDescription', '')],
+            ['lastWipe', '0'],
+            ['modCount', str(len(mods))],
+            ['mods', ';'.join(mods)],
+            ['open', flag('Open', True)],
+            ['public', flag('Public', False)],
+            ['pvp', flag('PVP', True)],
+            ['version', self._version_number()],
+        ]
+
+    def _game_port(self):
+        """The port advertised to clients: DefaultPort, the first one.
+
+        A real server advertises its DefaultPort and the client joins on the
+        one after it; see _build_a2s_info_response.
+        """
+        ports = list(self.server_ports or ())
+        return int(ports[0]) if ports else 16261
 
     def _build_a2s_player_response(self) -> bytes:
         """A2S_PLAYER reply for a sleeping (empty) server: zero players."""
@@ -760,14 +1037,55 @@ class GameManager:
         return self.A2S_HEADER + b"D" + bytes([0])
 
     def _build_a2s_rules_response(self) -> bytes:
-        """A2S_RULES reply advertising the game version as the sole rule."""
-        rules = {b"version": self._emu_version.encode("utf-8")}
-        payload = bytearray(self.A2S_HEADER + b"E")
-        payload.extend(struct.pack("<H", len(rules)))  # rule count (short)
-        for name, value in rules.items():
-            payload.extend(name + b"\x00")
-            payload.extend(value + b"\x00")
-        return bytes(payload)
+        """A2S_RULES reply: the real server's learned rules, or built from the INI.
+
+        May be longer than one datagram (a long mod list); the sender splits it.
+        """
+        rules = getattr(self, '_emu_rules', None)
+        if not rules:
+            rules = self._builtin_rules(getattr(self, '_emu_ini', {}))
+        note = getattr(self, '_emu_sleep_note', None)
+        if note:
+            rules = [[key, self._with_sleep_note(value, note) if key == 'description' else value]
+                     for key, value in rules]
+        return a2s.build_rules(rules)
+
+    @staticmethod
+    def _with_sleep_note(description, note):
+        """The server's description with the sleeping note in front of it.
+
+        The `description` rule is what the server list shows when a player
+        selects the server, before any join - the one place a sleeping server
+        can say so, and how to wake it, to somebody who has not clicked yet.
+        """
+        description = (description or '').strip()
+        # The server list draws it as rich text, where " <LINE> " is a line
+        # break - so the server's own description starts on a line of its own.
+        return f"{note} <LINE> {description}" if description else note
+
+    def _send_a2s(self, s, payload, addr, label='A2S reply'):
+        """Send an A2S reply, split into Source multi-packets if it is too big."""
+        for packet in a2s.split_reply(payload, secrets.randbits(31)):
+            self._reply(s, packet, addr, label)
+
+    def _reply(self, s, packet, addr, label):
+        """Send one reply, counting it for the listener's minute summary.
+
+        The count is what tells, from the server's log alone, whether replies
+        went out at all - a client that hears nothing back reports the server
+        as not responding, and without it that looks the same as the queries
+        never arriving.
+        """
+        stats = getattr(self, '_reply_stats', None)
+        try:
+            s.sendto(packet, addr)
+        except OSError as e:
+            if stats is not None:
+                stats[f"{label} FAILED ({e.__class__.__name__})"] = \
+                    stats.get(f"{label} FAILED ({e.__class__.__name__})", 0) + 1
+            raise
+        if stats is not None:
+            stats[label] = stats.get(label, 0) + 1
 
     def _build_raknet_pong(self, data: bytes) -> bytes:
         """Constructs a RakNet RAKNET_ID_UNCONNECTED_PONG payload."""
@@ -815,10 +1133,11 @@ class GameManager:
     def _handle_server_info_request(self, data: bytes, s, addr) -> bool:
         """Answer a Steam A2S query or RakNet ping. True if it is a join intent.
 
-        Returns True only when an authenticated A2S_INFO pushes the source over
-        the wake threshold - the loop turns that into a wake. Every other case
-        (a challenge round-trip, PLAYER/RULES, a RakNet pong) returns False: it
-        is answered to stay visible, but it is not by itself somebody joining.
+        Returns True only when an A2S_INFO lookup pushes the source over the
+        wake threshold (an authenticated one; with wake replies on, a bare one
+        too) - the loop turns that into a wake. Every other case (a challenge
+        round-trip, PLAYER/RULES, a RakNet pong) returns False: it is answered
+        to stay visible, but it is not by itself somebody joining.
         """
         ip = addr[0]
 
@@ -834,20 +1153,30 @@ class GameManager:
             received = self._a2s_received_challenge(data, qtype)
 
             if received is None or not hmac.compare_digest(received, challenge):
-                # No challenge yet, or a wrong/spoofed one: (re)issue a fresh one.
-                s.sendto(self.A2S_HEADER + bytes([self.A2S_CHALLENGE_REPLY])
-                         + challenge, addr)
+                # No challenge yet, or a wrong/spoofed one: (re)issue a fresh
+                # one - as the real server does for every query, A2S_INFO
+                # included; a client follows it straight away.
+                self._reply(s, self.A2S_HEADER + bytes([self.A2S_CHALLENGE_REPLY])
+                            + challenge, addr, "challenge")
+                if (qtype == self.A2S_INFO_REQ and received is None
+                        and self.wake_reply_enabled):
+                    # A bare lookup is the first packet of a Join click, and
+                    # with wake replies on one is enough to start the wake
+                    # (held for the join request; see the worker). Being
+                    # unchallenged it could be spoofed: the worst that buys is
+                    # a server booted for nobody, the same as a forged join.
+                    return self._note_a2s_intent(ip, threshold=self.wake_lookup_threshold)
                 return False
 
             if qtype == self.A2S_INFO_REQ:
-                s.sendto(self._build_a2s_info_response(), addr)
+                self._send_a2s(s, self._build_a2s_info_response(), addr, "A2S_INFO reply")
                 # An authenticated INFO is a real client asking about this server
-                # right now - the only join signal a Steam client ever gives us.
+                # right now.
                 return self._note_a2s_intent(ip)
             elif qtype == self.A2S_PLAYER_REQ:
-                s.sendto(self._build_a2s_player_response(), addr)
+                self._reply(s, self._build_a2s_player_response(), addr, "A2S_PLAYER reply")
             else:  # A2S_RULES_REQ
-                s.sendto(self._build_a2s_rules_response(), addr)
+                self._send_a2s(s, self._build_a2s_rules_response(), addr, "A2S_RULES reply")
             return False
 
         # Handle RakNet Direct IP Ping. Unlike the A2S branch above, this answers
@@ -856,7 +1185,7 @@ class GameManager:
         # (~1.4x). Intentionally unauthenticated - consistent with the project's
         # no-rate-limiting stance; do not assume parity with the A2S hardening.
         elif data[0] in (self.RAKNET_ID_UNCONNECTED_PING, self.RAKNET_ID_UNCONNECTED_PING_OPEN):
-            s.sendto(self._build_raknet_pong(data), addr)
+            self._reply(s, self._build_raknet_pong(data), addr, "RakNet pong")
         return False
 
     def _onwake_worker(self):
@@ -883,16 +1212,121 @@ class GameManager:
             self._wake_bind_failed = False
             self._wake_retry_after = 0.0
 
-            # Prepare server emulation info
-            self._emu_server_name = self.server_name + ' (sleeping)'
-            self._emu_max_players = 32
+            # Prepare server emulation info: what the game would tell Steam,
+            # from its own INI, unless a reply learned from it is on hand.
+            ini = self._read_ini()
+            self._emu_ini = ini
+            self._emu_server_name = ini.get('PublicName') or self.server_name
+            try:
+                self._emu_max_players = max(1, min(255, int(ini.get('MaxPlayers', 32))))
+            except ValueError:
+                self._emu_max_players = 32
+            self._emu_map = ini.get('Map') or 'Muldraugh, KY'
+            self._emu_password = bool((ini.get('Password') or '').strip())
             self._emu_secret = secrets.token_bytes(16)
             self._emu_version = self._resolve_game_version()
-            self.log(f"On-Wake emulation reporting game version {self._emu_version}.")
+            self._emu_game_port = self._game_port()
+            self._emu_tags = self._builtin_tags(ini)
+            self._emu_info, self._emu_rules = self._load_server_info()
+            self._emu_learned_steam_id = (self._emu_info or {}).get('steam_id')
+            # Shown in the server list when a player selects the server, before
+            # any join: the rules' description, with this in front of it.
+            self._emu_sleep_note = (f"Asleep - press Join to wake it up; it takes "
+                                    f"{raknet_door.describe_eta(self._last_boot_seconds())}.")
+            self._reply_stats = {}
+            source = ("the server's own, learned on its last run" if self._emu_info
+                      else "built-in (the server's own is learned the next time it runs)")
+            sleeping_info = self._build_a2s_info_response()
+            self.log(f"[server-info] sleeping info is {source}: "
+                     f"{a2s.describe(a2s.parse_info(sleeping_info))}")
+            self.log(f"[server-info] sleeping info bytes: {sleeping_info.hex()}")
+            self.log(f"[server-info] sleeping rules are "
+                     f"{'learned' if self._emu_rules else 'built-in'}: "
+                     f"{a2s.parse_rules(self._build_a2s_rules_response())!r}")
 
-            self.log(f"On-Wake listener active on {[s.getsockname()[1] for s in sockets]}.")
+            # The door that turns a waking join away with a message. Which
+            # socket each player came in on, so a resend goes back the same way.
+            door = raknet_door.RaknetDoor(deny_at=config.WAKE_DENY_AT, log=self.log)
+            door_sockets = {}
+            waking_since = None
+
+            # Diagnostics, always on: what kind of traffic each port sees,
+            # summarised once a minute as counts with no addresses, so "the
+            # server does not wake" can be read off the normal log - nothing
+            # arriving, joins arriving on the other port, or only server-list
+            # queries.
+            stats = {}
+            stats_since = time.monotonic()
+            rejected_joins_logged = 0
+            # [started, deadline, address] once the server-list wake has fired
+            # with wake replies on: the wake waits until then for a join request.
+            a2s_hold = None
+
+            def count(label, sock):
+                key = f"{label} on :{sock.getsockname()[1]}"
+                stats[key] = stats.get(key, 0) + 1
+
+            def summarise(final=False):
+                elapsed = int(time.monotonic() - stats_since)
+                if stats:
+                    detail = ", ".join(f"{n}x {k}" for k, n in sorted(stats.items()))
+                    sent = ", ".join(f"{n}x {k}" for k, n in sorted(self._reply_stats.items()))
+                    self.log(f"[wake] last {elapsed}s: {detail}; replies sent: {sent or 'none'}")
+                elif final or elapsed >= 600:
+                    self.log(f"[wake] last {elapsed}s: no packets received")
+                else:
+                    return False
+                return True
+
+            self.log(f"On-Wake listener active on {[s.getsockname()[1] for s in sockets]}; "
+                     f"wake replies {'on' if self.wake_reply_enabled else 'off'} "
+                     f"(deny at '{door.deny_at}'), server-list wake after "
+                     f"{self.wake_lookup_threshold if self.wake_reply_enabled else self.wake_a2s_threshold} "
+                     f"lookups in {int(self.wake_a2s_window)}s"
+                     + (f", held {self.wake_a2s_hold:g}s for a join request"
+                        if self.wake_reply_enabled else "") + ".")
             while not self._onwake_stop_event.is_set() and self.state == "sleeping":
-                readable, _, _ = select.select(sockets, [], [], 0.5)
+                if time.monotonic() - stats_since >= 60 and summarise():
+                    stats.clear()
+                    self._reply_stats.clear()
+                    stats_since = time.monotonic()
+
+                # The server-list wake's hold ran out with no join request:
+                # wake anyway, so a client whose join never reaches this port
+                # still gets a server (without the message).
+                if (a2s_hold is not None and waking_since is None
+                        and time.monotonic() >= a2s_hold[1]):
+                    self.log(f"[wake] no join request from {a2s_hold[2]} within "
+                             f"{self.wake_a2s_hold:g}s of its lookups; waking without "
+                             f"a message.")
+                    self.state = "running"
+                    return
+
+                # A join has been answered: give its denial (and anybody else's
+                # who knocked meanwhile) a moment to land, then wake. The state
+                # change is what ends this loop and frees the ports.
+                if waking_since is not None:
+                    try:
+                        resends = door.tick()
+                    except Exception as e:
+                        self.log(f"Wake reply resend failed: {e}")
+                        resends = []
+                    for addr, datagram in resends:
+                        try:
+                            self._reply(door_sockets[addr], datagram, addr, "door resend")
+                        except (KeyError, OSError):
+                            pass
+                    if (not door.busy()
+                            or time.monotonic() - waking_since >= self.wake_reply_grace):
+                        self.log(f"Wake reply sent to {door.denied_count()} player(s) "
+                                 + ("(all acknowledged)" if not door.busy()
+                                    else "(grace period over, some unacknowledged)")
+                                 + "; waking.")
+                        self.state = "running"
+                        return
+
+                readable, _, _ = select.select(
+                    sockets, [], [], 0.1 if waking_since is not None else 0.5)
                 for s in readable:
                     try:
                         data, addr = s.recvfrom(2048)
@@ -909,7 +1343,10 @@ class GameManager:
                     # on (game vs query), `head` the first bytes in hex. Behind
                     # config.WAKE_DEBUG: the game port is public, so unguarded
                     # this logs a line per scan packet and records player IPs.
-                    if config.WAKE_DEBUG:
+                    # A player past the door's handshake is left out: what they
+                    # send next is their Steam ticket and Login, and the Login
+                    # carries their password hash.
+                    if config.WAKE_DEBUG and not door.past_handshake(addr):
                         local_port = s.getsockname()[1]
                         head = data[:32].hex(" ")
                         self.log(
@@ -918,18 +1355,73 @@ class GameManager:
                         )
                     # -----------------------------------------------------------
 
-                    # Direct-IP / non-Steam join: the join really is a UDP packet
-                    # on the game port, so wake on it immediately.
-                    if self._player_trying_to_connect(data):
+                    # A join, with wake replies on: answer it through the door,
+                    # which handles the rest of that player's handshake too, and
+                    # start the wake. The message is composed once, at the
+                    # first join, so everyone in this wake hears the same ETA.
+                    joining = self._player_trying_to_connect(data)
+                    if joining:
+                        count("join request (OCR1)", s)
+                    elif addr in door_sockets:
+                        count("join handshake packet", s)
+                    elif data[0] == raknet_door.ID_OPEN_CONNECTION_REQUEST_1:
+                        # Looks like the start of a join but failed the strict
+                        # check: the packet to look at if a real player's
+                        # connection does not wake the server. Capped so a
+                        # scanner cannot fill the log.
+                        count("rejected join-like packet", s)
+                        if rejected_joins_logged < 20:
+                            rejected_joins_logged += 1
+                            self.log(f"[wake] 0x05 packet from {addr[0]}:{addr[1]} "
+                                     f"({len(data)}B) is not a join: "
+                                     f"{raknet_door.explain_not_join(data)}")
+                    elif data.startswith(self.A2S_HEADER) and len(data) >= 5:
+                        label = {self.A2S_INFO_REQ: "A2S_INFO", self.A2S_PLAYER_REQ: "A2S_PLAYER",
+                                 self.A2S_RULES_REQ: "A2S_RULES"}.get(data[4], "A2S other")
+                        if data[4] in self.A2S_QUERY_TYPES:
+                            challenged = self._a2s_received_challenge(data, data[4]) is not None
+                            label += " (with challenge)" if challenged else " (no challenge)"
+                        count(label, s)
+                    elif self._is_server_info_request(data):
+                        count("RakNet ping", s)
+                    else:
+                        count(f"other 0x{data[0]:02x}", s)
+
+                    if self.wake_reply_enabled and (joining or addr in door_sockets):
+                        if joining and waking_since is None:
+                            door.reason = raknet_door.compose_reason(
+                                self.wake_message, self._last_boot_seconds())
+                            waking_since = time.monotonic()
+                            self.log(f"Wake triggered by connection request from "
+                                     f"{addr[0]}:{addr[1]}; answering it.")
+                        door_sockets[addr] = s
+                        try:
+                            replies = door.handle(data, addr)
+                        except Exception as e:
+                            # Never let one bad packet end the listener: the
+                            # wake is already under way (waking_since is set),
+                            # and the grace period still completes it.
+                            self.log(f"Wake reply to {addr[0]}:{addr[1]} failed: {e}")
+                            replies = []
+                        for datagram in replies:
+                            try:
+                                self._reply(s, datagram, addr, "door reply")
+                            except OSError as e:
+                                self.log(f"Wake reply to {addr[0]}:{addr[1]} failed: {e}")
+                        continue
+
+                    # Direct-IP / non-Steam join with wake replies off: wake
+                    # on it immediately, silently, as before.
+                    if joining:
                         self.log(f"Wake triggered by connection request from {addr[0]}:{addr[1]}")
                         self.state = "running"
                         return  # Exit thread so ports are freed
 
                     # Steam browser/client A2S query (or RakNet ping): answer it to
-                    # stay visible. A Steam client's real join never reaches us as a
-                    # packet, so the handler also decides - from repeated
-                    # authenticated A2S_INFO queries - when a source is a join
-                    # attempt rather than a passing browse, and we wake on that.
+                    # stay visible. The handler also decides - from repeated
+                    # A2S_INFO lookups - when a source is trying to join rather
+                    # than passing by, which wakes the server even if that
+                    # client's join request never reaches this port.
                     if self._is_server_info_request(data):
                         try:
                             wake = self._handle_server_info_request(data, s, addr)
@@ -939,10 +1431,31 @@ class GameManager:
                         except Exception as e:
                             wake = False
                             self.log(f"Emulated server info sent to {addr[0]}:{addr[1]} failed: {e}")
-                        if wake:
+                        if wake and not self.wake_reply_enabled:
                             self.log(f"Wake triggered by A2S join intent from {addr[0]}:{addr[1]}")
                             self.state = "running"
                             return  # Exit thread so ports are freed
+                        # With wake replies on, the server-list wake still
+                        # happens - it is the fallback for any client whose join
+                        # never arrives as a join request - but it is held
+                        # first. Clicking Join, a client tries Steam P2P before
+                        # its direct join, which a capture shows landing about
+                        # 5.5s after the click's lookup and 12s after the first
+                        # lookup of a browse. Waking sooner would put that join
+                        # on a booting server with no answer; held, the join
+                        # arrives, gets the message, and wakes the server
+                        # itself. Each further lookup extends the hold, up to a
+                        # ceiling, so a player still browsing is not cut off.
+                        if wake and waking_since is None:
+                            now = time.monotonic()
+                            if a2s_hold is None:
+                                a2s_hold = [now, now + self.wake_a2s_hold, addr[0]]
+                                self.log(f"[wake] lookup from {addr[0]}; waiting up to "
+                                         f"{self.wake_a2s_hold:g}s for its join request, "
+                                         f"then waking anyway.")
+                            else:
+                                a2s_hold[1] = min(a2s_hold[0] + self.wake_a2s_hold_max,
+                                                  now + self.wake_a2s_hold)
                         continue
 
                     # Neither a join nor a known info query: this is where a real
@@ -956,10 +1469,17 @@ class GameManager:
                             f"byte0=0x{data[0]:02x} len={len(data)} from {addr[0]}:{addr[1]}"
                         )
 
+        except Exception:
+            # Without this a crash here ended the thread with nothing but
+            # "stopped" in the log; the reconcile loop restarts it, but the
+            # cause would be lost.
+            self.log(f"On-Wake listener crashed:\n{traceback.format_exc()}")
         finally:
+            if sockets and 'summarise' in locals():
+                summarise(final=True)
             for s in sockets:
                 s.close()
-            self.log("On-Wake listener thread stopped.")
+            self.log(f"On-Wake listener thread stopped (desired state '{self.state}').")
 
     # Directories the game expects to find under its data directory. On a fresh
     # volume it does not create them itself before using them, and each one it
@@ -1323,6 +1843,19 @@ class GameManager:
         except OSError as e:
             self.log(f"Could not roll the server log {self.server_log_path}: {e}")
 
+    # The `servers.ports` entries the game is handed, in order: the first is its
+    # DefaultPort, the second its UDPPort (the one a client's RakNet join lands
+    # on). Passed on the command line, which beats the INI, so the ports the
+    # game uses are always the ones the wake listener binds while it sleeps.
+    PORT_FLAGS = ('-port', '-udpport')
+
+    def _launch_command(self):
+        """The game's launch command, with this server's ports."""
+        cmd = [self.server_script, "-servername", self.server_name]
+        for flag, port in zip(self.PORT_FLAGS, self.server_ports or ()):
+            cmd += [flag, str(int(port))]
+        return cmd
+
     def manage_server_process(self, start=True):
         """Starts or stops the game server subprocess."""
         with self.resource_lock:
@@ -1357,7 +1890,7 @@ class GameManager:
                     self._apply_launch_params()
                     self._roll_server_log()
                     self.server_log_handle = open(self.server_log_path, "a")
-                    cmd = [self.server_script, "-servername", self.server_name]
+                    cmd = self._launch_command()
                     self.server_process = subprocess.Popen(
                         cmd, stdin=subprocess.PIPE, stdout=self.server_log_handle,
                         stderr=subprocess.STDOUT, text=True, bufsize=1
@@ -1374,6 +1907,8 @@ class GameManager:
                     self._idle_since = None
                     # A fresh launch may be a fresh game version; re-capture it.
                     self._version_captured = False
+                    # ...and the server info it answers queries with.
+                    self._info_learn_attempts = 0
                     self.roster_thread = threading.Thread(
                         target=self._roster_worker, args=(generation,), daemon=True
                     )
@@ -1428,6 +1963,7 @@ class GameManager:
             # capture it once per launch so it can be advertised while sleeping.
             if game_alive:
                 self._maybe_capture_version()
+                self._maybe_learn_server_info()
 
             if current_goal == "initializing":
                 self._reconcile_initializing(game_alive)
@@ -1520,7 +2056,9 @@ class Orchestrator:
                         'name': s.name, 
                         'ports': s.ports,
                         'state': s.default_state,
-                        'idle_sleep_seconds': s.idle_sleep_seconds or 0
+                        'idle_sleep_seconds': s.idle_sleep_seconds or 0,
+                        'wake_reply_enabled': s.wake_reply_enabled is not False,
+                        'wake_message': s.wake_message,
                     }
                     for s in db_servers
                 ]
@@ -1560,6 +2098,8 @@ class Orchestrator:
                 # changing it must not cost the players on the server their
                 # session the way a rebuild would.
                 m_entry['object'].set_idle_sleep_seconds(server_data['idle_sleep_seconds'])
+                m_entry['object'].set_wake_reply(server_data['wake_reply_enabled'],
+                                                 server_data['wake_message'])
                 active_list.append(m_entry)
 
         # Start managers that are missing (new servers, and rebuilds above)
@@ -1574,7 +2114,9 @@ class Orchestrator:
                     initial_state=server_data['state'],
                     idle_sleep_seconds=server_data['idle_sleep_seconds']
                 )
-                thread = threading.Thread(target=game_manager_object.run, name=f"GameManager-{server_data['name']}", daemon=False)
+                game_manager_object.set_wake_reply(server_data['wake_reply_enabled'],
+                                                   server_data['wake_message'])
+                thread =threading.Thread(target=game_manager_object.run, name=f"GameManager-{server_data['name']}", daemon=False)
                 thread.start()
                 active_list.append({
                     'name': server_data['name'],

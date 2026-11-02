@@ -72,6 +72,7 @@ const NAV_GROUPS = [
       { to: '/admin/audit', text: 'Audit Log', icon: 'journal-text' },
       { to: '/admin/jobs', text: 'Scheduled Jobs', icon: 'clock-history', adminOnly: true },
       { to: '/admin/alerts', text: 'Alerts', icon: 'megaphone', adminOnly: true },
+      { to: '/admin/push', text: 'Push Notifications', icon: 'bell', adminOnly: true },
       { to: '/admin/settings', text: 'Settings', icon: 'sliders', adminOnly: true }
     ]
   }

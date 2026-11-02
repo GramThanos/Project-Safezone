@@ -11,7 +11,9 @@ Grouping: one relay call carries a whole batch of devices, and the game-server
 shares signatures and connections within it. Web Push itself has no batch call.
 """
 import logging
-from datetime import datetime, time, timedelta
+import re
+from datetime import datetime, time, timedelta, timezone
+from urllib.parse import urlsplit
 
 from src.models.push_subscription import PushSubscription
 from src.utils import settings
@@ -27,6 +29,13 @@ RELAY_TIMEOUT = 120
 # How long after the reminder time a reminder may still go out. A scheduler
 # that was down at 18:00 should remind at 18:20, not at 23:50.
 LATE_WINDOW = timedelta(hours=3)
+
+# Contact hosts Apple's push service refuses (403 BadJwtToken). Mirrors
+# `game-server/src/push.py`, which has the final say; this copy is for picking
+# a better candidate and for the admin panel's warning.
+LOCAL_SUFFIXES = ('.local', '.localhost', '.localdomain', '.internal', '.lan',
+                  '.home.arpa', '.test', '.invalid', '.example')
+EMAIL_RE = re.compile(r'^[^@\s<>]+@[^@\s<>]+$')
 
 
 def parse_time(value):
@@ -55,8 +64,18 @@ def reminder_due(now_local, at):
     From the reminder time until ``LATE_WINDOW`` after it, and never past
     midnight - the day the reminder is about ends there.
     """
-    start = now_local.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
+    start = window_start(now_local, at)
     return start <= now_local < start + LATE_WINDOW
+
+
+def window_start(now_local, at):
+    """Today's reminder time, in ``now_local``'s timezone."""
+    return now_local.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
+
+
+def utc_naive(moment):
+    """An aware datetime as the naive UTC the database columns hold."""
+    return moment.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def seconds_until_midnight(now_local):
@@ -70,29 +89,66 @@ def seconds_until_midnight(now_local):
     return max(60, int((midnight - now_local).total_seconds()))
 
 
-def vapid_subject():
-    """The contact push services are given: the site's address when it is https.
+def is_local_subject(subject):
+    """Whether a `mailto:`/`https:` contact names a host Apple will refuse."""
+    if not isinstance(subject, str):
+        return True
+    if subject.startswith('mailto:'):
+        host = subject[len('mailto:'):].rpartition('@')[2].strip().lower()
+    else:
+        try:
+            host = (urlsplit(subject).hostname or '').lower()
+        except ValueError:
+            return True
+    if not host or '.' not in host or host.endswith(LOCAL_SUFFIXES):
+        return True
+    return ':' in host or bool(re.fullmatch(r'[0-9.]+', host))
 
-    Otherwise None, and the game-server uses its own PUSH_SUBJECT.
+
+def vapid_subject():
+    """The contact push services are given, or None for the game-server's own.
+
+    The site's address when it is https on a public name; otherwise the mail
+    From address, if it is a real mailbox. Apple refuses a token whose contact
+    is a local name (`admin@localhost`, a LAN host), so neither is offered
+    then, and the game-server falls back to its PUSH_SUBJECT.
     """
     url = (settings.get('site_url') or '').strip()
-    return url if url.startswith('https://') else None
+    if url.startswith('https://') and not is_local_subject(url):
+        return url
+    sender = (settings.get('smtp_from') or settings.get('smtp_user') or '').strip()
+    if EMAIL_RE.match(sender) and not is_local_subject(f'mailto:{sender}'):
+        return f'mailto:{sender}'
+    return None
+
+
+def relay_info():
+    """The game-server's push details, or None if it is unreachable.
+
+    ``{'public_key', 'default_subject', 'default_subject_local'}`` - the last
+    two only from a game-server new enough to report them.
+    """
+    payload, status = gs_request('GET', '/api/push/key')
+    if status != 200:
+        return None
+    data = payload.get('data') or {}
+    return data if data.get('public_key') else None
 
 
 def public_key():
     """The VAPID public key from the game-server, or None if it is unreachable."""
-    payload, status = gs_request('GET', '/api/push/key')
-    if status != 200:
-        return None
-    return (payload.get('data') or {}).get('public_key')
+    info = relay_info()
+    return info['public_key'] if info else None
 
 
-def send(endpoints, ttl, topic):
+def send(endpoints, ttl, topic, urgency='normal', timeout=RELAY_TIMEOUT):
     """Push to every endpoint, in relay-sized batches.
 
-    Returns ``{endpoint: result}``, where result is the game-server's verdict
-    (``ok`` / ``gone`` / ``invalid`` / ``failed``). A batch the game-server
-    could not take is ``failed`` throughout.
+    Returns ``{endpoint: {'result', 'status', 'reason'}}``, where result is the
+    game-server's verdict (``ok`` / ``gone`` / ``invalid`` / ``failed``) and
+    reason the push service's word on anything else. A batch the game-server
+    could not take at all is ``unsent`` throughout: nothing reached a push
+    service, so the reminder job tries those devices again on its next run.
     """
     outcomes = {}
     subject = vapid_subject()
@@ -102,17 +158,30 @@ def send(endpoints, ttl, topic):
             'endpoints': chunk,
             'ttl': ttl,
             'topic': topic,
+            'urgency': urgency,
             'subject': subject,
-        }, timeout=RELAY_TIMEOUT)
+        }, timeout=timeout)
         results = (payload.get('data') or {}).get('results') if status == 200 else None
         if not isinstance(results, list) or len(results) != len(chunk):
-            logger.error(f"Push relay refused a batch of {len(chunk)} ({status}): "
-                         f"{payload.get('error')}")
-            outcomes.update({endpoint: 'failed' for endpoint in chunk})
+            error = payload.get('error') or f'game-server answered {status}'
+            logger.error(f"Push relay refused a batch of {len(chunk)} ({status}): {error}")
+            outcomes.update({endpoint: {'result': 'unsent', 'status': None, 'reason': error}
+                             for endpoint in chunk})
             continue
         for endpoint, result in zip(chunk, results):
-            outcomes[endpoint] = result.get('result') if isinstance(result, dict) else 'failed'
+            if not isinstance(result, dict):
+                result = {}
+            outcomes[endpoint] = {
+                'result': result.get('result') or 'failed',
+                'status': result.get('status'),
+                'reason': result.get('reason'),
+            }
     return outcomes
+
+
+def _verdict(outcome):
+    """The result word of an outcome, whether a `send` dict or a bare string."""
+    return outcome.get('result') if isinstance(outcome, dict) else outcome
 
 
 def extend_session(session, sid, expires_at):
@@ -133,15 +202,21 @@ def bind(row, current_user):
     row.token_version = int(current_user.get('tv') or 0)
 
 
-def record(session, outcomes):
+def record(session, outcomes, reminded=False):
     """Forget dead subscriptions and stamp the ones that worked.
 
     ``gone`` is the push service saying the device unsubscribed; ``invalid`` is
     an endpoint the game-server will never send to. Neither will ever work, so
-    both are deleted. Returns ``(sent, removed)``.
+    both are deleted. With ``reminded``, every device a push service answered
+    for - delivered or refused - is stamped as reminded today, so it is tried
+    once a day; ``unsent`` ones never reached one and are left to the next run.
+    Returns ``(sent, removed)``.
     """
-    dead = [PushSubscription.hash_endpoint(e) for e, r in outcomes.items() if r in ('gone', 'invalid')]
-    sent = [PushSubscription.hash_endpoint(e) for e, r in outcomes.items() if r == 'ok']
+    verdicts = {e: _verdict(o) for e, o in outcomes.items()}
+    dead = [PushSubscription.hash_endpoint(e) for e, r in verdicts.items() if r in ('gone', 'invalid')]
+    sent = [PushSubscription.hash_endpoint(e) for e, r in verdicts.items() if r == 'ok']
+    tried = [PushSubscription.hash_endpoint(e) for e, r in verdicts.items() if r in ('ok', 'failed')]
+    now = datetime.utcnow()
     removed = 0
     if dead:
         removed = (session.query(PushSubscription)
@@ -150,5 +225,38 @@ def record(session, outcomes):
     if sent:
         (session.query(PushSubscription)
          .filter(PushSubscription.endpoint_hash.in_(sent))
-         .update({'last_sent_at': datetime.utcnow()}, synchronize_session=False))
+         .update({'last_sent_at': now}, synchronize_session=False))
+    if reminded and tried:
+        (session.query(PushSubscription)
+         .filter(PushSubscription.endpoint_hash.in_(tried))
+         .update({'reminded_at': now}, synchronize_session=False))
     return len(sent), removed
+
+
+def summarise_failures(outcomes):
+    """Everything that did not deliver, grouped: ``'2 x 403 BadJwtToken'``."""
+    counts = {}
+    for outcome in outcomes.values():
+        if not isinstance(outcome, dict) or outcome.get('result') == 'ok':
+            continue
+        label = ' '.join(str(part) for part in (outcome.get('status') or outcome.get('result'),
+                                                outcome.get('reason')) if part)
+        counts[label] = counts.get(label, 0) + 1
+    return ', '.join(f'{n} x {label}' for label, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+def service_name(endpoint):
+    """Which browser vendor's push service an endpoint belongs to, for display."""
+    try:
+        host = (urlsplit(endpoint).hostname or '').lower()
+    except ValueError:
+        return 'unknown'
+    if host == 'fcm.googleapis.com':
+        return 'Google (Chrome, Android, Edge on Android)'
+    if host == 'updates.push.services.mozilla.com':
+        return 'Mozilla (Firefox)'
+    if host.endswith('.push.apple.com'):
+        return 'Apple (Safari, iPhone, iPad)'
+    if host.endswith('.notify.windows.com'):
+        return 'Microsoft (Edge on Windows)'
+    return host or 'unknown'
