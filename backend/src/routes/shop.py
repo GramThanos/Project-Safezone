@@ -132,7 +132,7 @@ def _listing_view(listing, reward, bought_today):
             'kind': reward.kind,
             'name': reward.name,
             'description': reward.description,
-            'icon': reward.icon,
+            'icon': reward.icon_url,
         },
     }
 

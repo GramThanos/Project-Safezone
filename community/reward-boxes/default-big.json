@@ -6,7 +6,7 @@
     {
       "kind": "item",
       "name": "Box of 12g Rounds",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/ShotgunAmmoBox.png",
+      "icon": "https://pzwiki.net/w/images/0/06/ShotgunAmmoBox.png",
       "in_game_id": "Base.ShotgunShellsBox",
       "description": "",
       "count": 1,
@@ -15,7 +15,7 @@
     {
       "kind": "item",
       "name": "Box of Nails",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/NailsBox.png",
+      "icon": "https://pzwiki.net/w/images/e/e4/NailsBox.png",
       "in_game_id": "Base.NailsBox",
       "description": "",
       "count": 1,
@@ -24,7 +24,7 @@
     {
       "kind": "item",
       "name": "Firefighter Axe",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Axe.png",
+      "icon": "https://pzwiki.net/w/images/f/fb/Axe.png",
       "in_game_id": "Base.Axe",
       "description": "",
       "count": 1,
@@ -33,7 +33,7 @@
     {
       "kind": "item",
       "name": "Military Backpack",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/AliceBag_SandCamo.png",
+      "icon": "https://pzwiki.net/w/images/c/c5/AliceBag_SandCamo.png",
       "in_game_id": "Base.Bag_ALICEpack_DesertCamo",
       "description": "",
       "count": 1,
@@ -42,7 +42,7 @@
     {
       "kind": "item",
       "name": "JS-2000 Shotgun",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Firearm_PumpShotgun.png",
+      "icon": "https://pzwiki.net/w/images/b/be/Firearm_PumpShotgun.png",
       "in_game_id": "Base.Shotgun",
       "description": "",
       "count": 1,
@@ -51,7 +51,7 @@
     {
       "kind": "item",
       "name": "Sledgehammer",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Sledgehammer2.png",
+      "icon": "https://pzwiki.net/w/images/9/94/Sledgehammer2.png",
       "in_game_id": "Base.Sledgehammer2",
       "description": "",
       "count": 1,
@@ -60,7 +60,7 @@
     {
       "kind": "item",
       "name": "Machete",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Machete_Forged.png",
+      "icon": "https://pzwiki.net/w/images/4/40/Machete_Forged.png",
       "in_game_id": "Base.Machete",
       "description": "",
       "count": 1,
@@ -69,7 +69,7 @@
     {
       "kind": "item",
       "name": "Katana",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Katana.png",
+      "icon": "https://pzwiki.net/w/images/e/e9/Katana.png",
       "in_game_id": "Base.Katana",
       "description": "",
       "count": 1,

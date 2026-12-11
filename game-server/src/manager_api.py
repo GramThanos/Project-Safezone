@@ -26,6 +26,7 @@ import local_mods
 import characters
 import workshop
 import items
+import images
 import reward_boxes
 import server_templates
 import steam
@@ -1012,6 +1013,25 @@ def list_items():
     # `stale` set means the cached copy could not be refreshed: still usable,
     # just older than we would like, which is worth saying rather than hiding.
     return jsonify({'data': payload, 'stale': error})
+
+
+@app.route('/api/images/fetch', methods=['POST'])
+@require_auth
+def fetch_image():
+    """Download one reward icon for the backend to keep (see `images.py`).
+
+    https only, public addresses only, a size cap, and the body must be an
+    image by its own bytes - so this cannot be used to read anything internal.
+    """
+    data = request.get_json(silent=True) or {}
+    url = data.get('url')
+    if not isinstance(url, str) or not url.strip():
+        return jsonify({'error': 'url is required'}), 400
+    result, error = images.fetch(url.strip())
+    if error:
+        _log(f"Icon fetch refused or failed: {error}")
+        return jsonify({'error': error}), 422
+    return jsonify(result)
 
 
 @app.route('/api/reward-boxes', methods=['GET'])

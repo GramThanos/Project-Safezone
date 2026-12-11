@@ -104,5 +104,33 @@ class TestParseItemList(unittest.TestCase):
         self.assertEqual(items.parse_item_list('nothing like a table')[0], [])
 
 
+class TestIconPath(unittest.TestCase):
+    """Icons link the image file, under MediaWiki's hashed layout, because
+    PZwiki's `Special:FilePath` page sits behind a challenge an <img> cannot pass."""
+
+    def test_hashed_directory_layout(self):
+        # Checked against the live wiki: pzwiki.net/w/images/f/fb/Axe.png
+        self.assertEqual(items.icon_path('Axe.png'), 'f/fb/Axe.png')
+        self.assertEqual(items.icon_path('BlowTorch.png'), '2/23/BlowTorch.png')
+
+    def test_title_is_put_in_database_form_first(self):
+        self.assertEqual(items.icon_path('axe.png'), items.icon_path('Axe.png'))
+        self.assertEqual(items.icon_path('Hand Axe.png'), items.icon_path('Hand_Axe.png'))
+
+    def test_already_a_path_or_nothing(self):
+        self.assertEqual(items.icon_path('f/fb/Axe.png'), 'f/fb/Axe.png')
+        self.assertIsNone(items.icon_path(''))
+        self.assertIsNone(items.icon_path(None))
+
+    def test_an_old_cached_catalog_is_served_with_paths(self):
+        served = items._with_icon_paths({
+            'items': [{'id': 'Base.Axe', 'icon': 'Axe.png'}, {'id': 'Base.X', 'icon': None}],
+            'icon_base': 'https://pzwiki.net/w/index.php?title=Special:FilePath/',
+        })
+        self.assertEqual(served['icon_base'], items.config.ITEM_CATALOG_ICON_BASE)
+        self.assertEqual(served['items'][0]['icon'], 'f/fb/Axe.png')
+        self.assertIsNone(served['items'][1]['icon'])
+
+
 if __name__ == '__main__':
     unittest.main()

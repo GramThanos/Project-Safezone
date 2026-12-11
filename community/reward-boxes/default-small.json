@@ -6,7 +6,7 @@
     {
       "kind": "item",
       "name": "Canned Beans (Open)",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/BeansOpen.png",
+      "icon": "https://pzwiki.net/w/images/6/61/BeansOpen.png",
       "in_game_id": "Base.OpenBeans",
       "description": "",
       "count": 2,
@@ -15,7 +15,7 @@
     {
       "kind": "item",
       "name": "Canned Carrots (Open)",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/CannedCarrotsOpen.png",
+      "icon": "https://pzwiki.net/w/images/d/da/CannedCarrotsOpen.png",
       "in_game_id": "Base.CannedCarrotsOpen",
       "description": "",
       "count": 2,
@@ -24,7 +24,7 @@
     {
       "kind": "item",
       "name": "Canned Corn (Open)",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/CannedCornOpen.png",
+      "icon": "https://pzwiki.net/w/images/b/be/CannedCornOpen.png",
       "in_game_id": "Base.CannedCornOpen",
       "description": "",
       "count": 2,
@@ -33,7 +33,7 @@
     {
       "kind": "item",
       "name": "Cigarette",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Cigarette.png",
+      "icon": "https://pzwiki.net/w/images/1/1f/Cigarette.png",
       "in_game_id": "Base.CigaretteSingle",
       "description": "",
       "count": 5,
@@ -42,7 +42,7 @@
     {
       "kind": "item",
       "name": "Matchbox",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Matchbox.png",
+      "icon": "https://pzwiki.net/w/images/0/06/Matchbox.png",
       "in_game_id": "Base.Matchbox",
       "description": "",
       "count": 1,
@@ -51,7 +51,7 @@
     {
       "kind": "item",
       "name": "Screwdriver",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Screwdriver_Blue.png",
+      "icon": "https://pzwiki.net/w/images/f/f1/Screwdriver_Blue.png",
       "in_game_id": "Base.Screwdriver",
       "description": "",
       "count": 1,
@@ -60,7 +60,7 @@
     {
       "kind": "item",
       "name": "Claw Hammer",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Hammer.png",
+      "icon": "https://pzwiki.net/w/images/8/81/Hammer.png",
       "in_game_id": "Base.Hammer",
       "description": "",
       "count": 1,
@@ -69,7 +69,7 @@
     {
       "kind": "item",
       "name": "Nightstick",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/NightStick.png",
+      "icon": "https://pzwiki.net/w/images/3/3c/NightStick.png",
       "in_game_id": "Base.Nightstick",
       "description": "",
       "count": 1,
@@ -78,7 +78,7 @@
     {
       "kind": "item",
       "name": "Box of 9x19mm Rounds",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/HandgunAmmoBox.png",
+      "icon": "https://pzwiki.net/w/images/d/de/HandgunAmmoBox.png",
       "in_game_id": "Base.Bullets9mmBox",
       "description": "",
       "count": 1,
@@ -87,7 +87,7 @@
     {
       "kind": "item",
       "name": "Tactical Walkie Talkie",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/WalkieTalkiePolice.png",
+      "icon": "https://pzwiki.net/w/images/c/c9/WalkieTalkiePolice.png",
       "in_game_id": "Base.WalkieTalkie4",
       "description": "",
       "count": 1,
@@ -96,7 +96,7 @@
     {
       "kind": "item",
       "name": "Bandage (Sterilized)",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Bandage.png",
+      "icon": "https://pzwiki.net/w/images/0/0c/Bandage.png",
       "in_game_id": "Base.AlcoholBandage",
       "description": "",
       "count": 6,

@@ -279,7 +279,7 @@ def box_odds():
                             'id': reward.id,
                             'name': reward.name,
                             'description': reward.description,
-                            'icon': reward.icon,
+                            'icon': reward.icon_url,
                             'kind': reward.kind,
                         },
                         # How many drop when this entry is the one picked. Always

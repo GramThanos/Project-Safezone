@@ -23,7 +23,7 @@ const MAX_ROWS = 300;
 
 export const itemIconUrl = (catalog, item) => (
   catalog && catalog.icon_base && item && item.icon
-    ? catalog.icon_base + encodeURIComponent(item.icon)
+    ? catalog.icon_base + item.icon.split('/').map(encodeURIComponent).join('/')
     : null
 );
 

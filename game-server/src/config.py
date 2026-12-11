@@ -159,12 +159,18 @@ ITEM_CATALOG_URL = os.getenv(
     'ITEM_CATALOG_URL',
     'https://pzwiki.net/w/index.php?title=PZwiki:Item_list&action=raw'
 )
-# Icons are referenced by file name; `Special:FilePath` redirects to the real
-# image without needing MediaWiki's hashed directory layout.
+# Icons are linked as the image files themselves, under MediaWiki's hashed
+# directory layout (`items.icon_path`). Not `Special:FilePath`: that is a page,
+# and PZwiki's pages sit behind a Cloudflare challenge an <img> cannot pass.
 ITEM_CATALOG_ICON_BASE = os.getenv(
     'ITEM_CATALOG_ICON_BASE',
-    'https://pzwiki.net/w/index.php?title=Special:FilePath/'
+    'https://pzwiki.net/w/images/'
 )
+# Reward icons are copied once into the backend's database (`images.py`), so a
+# player's page never depends on the wiki. Icons are small; this is generous.
+REWARD_ICON_MAX_BYTES = int(os.getenv('REWARD_ICON_MAX_BYTES', str(512 * 1024)))
+REWARD_ICON_TIMEOUT = float(os.getenv('REWARD_ICON_TIMEOUT', '10'))
+
 # A week. Item ids change only when the game does.
 ITEM_CATALOG_TTL = int(os.getenv('ITEM_CATALOG_TTL', '604800'))
 ITEM_CATALOG_TIMEOUT = float(os.getenv('ITEM_CATALOG_TIMEOUT', '30'))

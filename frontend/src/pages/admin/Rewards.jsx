@@ -34,6 +34,7 @@ function Rewards() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [warning, setWarning] = useState('');
   // false = modal closed; null = creating; a reward object = editing that one.
   const [modalReward, setModalReward] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -59,12 +60,13 @@ function Rewards() {
 
   // Save from the modal: throws on failure so the modal surfaces it over its own
   // content, and reloads the list on success.
+  // A saved reward whose icon could not be copied still saves; the warning
+  // says players will load it from the original site meanwhile.
   const saveReward = async (payload) => {
-    if (modalReward) {
-      await api.admin.rewards.update(token, modalReward.id, payload);
-    } else {
-      await api.admin.rewards.create(token, payload);
-    }
+    const result = modalReward
+      ? await api.admin.rewards.update(token, modalReward.id, payload)
+      : await api.admin.rewards.create(token, payload);
+    setWarning(result?.warning || '');
     await loadData();
   };
 
@@ -86,8 +88,8 @@ function Rewards() {
     // IDs, while item IDs/names provide stable duplicate detection.
     downloadJson({
       type: 'project-safezone-rewards', version: 1,
-      rewards: rewards.map(({ kind, name, description, icon, in_game_id, commands, active, coin_value }) =>
-        ({ kind, name, description, icon, in_game_id, commands, active, coin_value }))
+      rewards: rewards.map(({ kind, name, description, icon, icon_source, in_game_id, commands, active, coin_value }) =>
+        ({ kind, name, description, icon: icon_source ?? icon, in_game_id, commands, active, coin_value }))
     }, 'project-safezone-rewards.json');
   };
 
@@ -154,6 +156,7 @@ function Rewards() {
 
       {error && <div className="alert alert-danger" role="alert">{error}</div>}
       {notice && <div className="alert alert-success" role="alert">{notice}</div>}
+      {warning && <div className="alert alert-warning" role="alert">{warning}</div>}
 
       {loading ? <Spinner /> : (
         rewards.length === 0 ? (

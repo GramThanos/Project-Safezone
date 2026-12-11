@@ -29,7 +29,7 @@ from src.routes.claims import USERNAME_RE, link_character
 from src.utils.game_server import gs_request, gs_stream
 from src.utils.redis_utils import apply_live_state, get_online_players
 from src.utils import (loot, audit, settings, mailer, paging, notify, jobs, moderation,
-                       alerting, channels, character_info, coins)
+                       alerting, channels, character_info, coins, reward_icons)
 from src.utils.actions import fetch_catalog, role_allows, validate_action
 from src.utils.rewards import (validate_reward_payload, validate_usable_commands,
                                validate_item_count)
@@ -1793,7 +1793,8 @@ def import_reward_box(current_user):
         prepared.append((payload, weight, count))
 
     try:
-        summary = {'created': 0, 'reused': 0, 'added': 0, 'reweighted': 0, 'removed': 0}
+        summary = {'created': 0, 'reused': 0, 'added': 0, 'reweighted': 0, 'removed': 0,
+                   'icons_not_copied': 0}
         with db.get_db() as session:
             box = session.get(Box, box_id)
             if not box:
@@ -1822,6 +1823,10 @@ def import_reward_box(current_user):
                     )
                     session.add(reward)
                     session.flush()
+                    # Copied now rather than on first view, so a crate opened
+                    # straight after the import shows its icons at once.
+                    if reward_icons.sync(reward):
+                        summary['icons_not_copied'] += 1
                     existing[key] = reward
                     summary['created'] += 1
                 else:

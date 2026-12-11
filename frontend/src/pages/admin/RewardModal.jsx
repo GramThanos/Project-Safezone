@@ -17,7 +17,8 @@ const formFromReward = (reward) => reward ? {
   kind: reward.kind,
   name: reward.name || '',
   description: reward.description || '',
-  icon: reward.icon || '',
+  // `icon` is what browsers load (our own copy); `icon_source` is what was typed.
+  icon: reward.icon_source ?? reward.icon ?? '',
   in_game_id: reward.in_game_id || '',
   commands: reward.commands || '',
   active: reward.active !== false,

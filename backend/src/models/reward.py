@@ -24,10 +24,22 @@ listed at, so buying a reward and selling it back can never make coins.
 ``action_id`` / ``action_params`` are the legacy catalog columns, retained so a
 reward authored before free-text commands still reads and delivers; new usables
 use ``commands``.
+
+``icon`` is the URL an admin gave. A remote one is copied into ``icon_data``
+(see `src/utils/reward_icons.py`) and browsers are sent to our own copy, so a
+player's page never depends on the wiki it came from; ``icon_source`` is the
+URL the copy was made from, so a changed ``icon`` is seen as not copied yet.
 """
+import hashlib
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, JSON
+from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, JSON, LargeBinary
+from sqlalchemy.dialects import mysql
+from sqlalchemy.orm import deferred
 from src.database import Base
+
+
+def is_remote_icon(url):
+    return isinstance(url, str) and url.lower().startswith(('https://', 'http://'))
 
 
 class Reward(Base):
@@ -43,6 +55,11 @@ class Reward(Base):
     name = Column(String(128), nullable=False)
     description = Column(Text)
     icon = Column(String(512))
+    # Our own copy of a remote icon. Deferred: every list of rewards would
+    # otherwise drag the images along with it.
+    icon_data = deferred(Column(LargeBinary().with_variant(mysql.MEDIUMBLOB(), 'mysql')))
+    icon_type = Column(String(32))
+    icon_source = Column(String(512))
     in_game_id = Column(String(64))        # for items (e.g. "Base.Axe")
     commands = Column(Text)                # for usables: free-text command sequence
     action_id = Column(String(64))         # legacy usables: game-server action catalog id
@@ -56,13 +73,39 @@ class Reward(Base):
     def __repr__(self):
         return f"<Reward(id={self.id}, kind='{self.kind}', name='{self.name}')>"
 
+    @property
+    def icon_cached(self):
+        return bool(self.icon) and self.icon_source == self.icon
+
+    @property
+    def icon_version(self):
+        if not self.icon:
+            return None
+        return hashlib.sha1(self.icon.encode('utf-8')).hexdigest()[:12]
+
+    @property
+    def icon_url(self):
+        """What a browser should load: our copy for a remote icon, else the icon as given.
+
+        Always our route for a remote icon, copied or not - the route copies it
+        on first use, or sends the browser on to the source if it cannot. The
+        version is the source URL's hash, so changing the icon changes the URL
+        and the year-long browser cache never shows the old one.
+        """
+        if not is_remote_icon(self.icon) or self.id is None:
+            return self.icon
+        return f'/api/reward-icons/{self.id}?v={self.icon_version}'
+
     def to_dict(self):
         return {
             'id': self.id,
             'kind': self.kind,
             'name': self.name,
             'description': self.description,
-            'icon': self.icon,
+            'icon': self.icon_url,
+            # The URL as authored, for the edit form; `icon` is for display.
+            'icon_source': self.icon,
+            'icon_cached': self.icon_cached,
             'in_game_id': self.in_game_id,
             'commands': self.commands,
             'action_id': self.action_id,

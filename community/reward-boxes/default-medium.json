@@ -6,7 +6,7 @@
     {
       "kind": "item",
       "name": "Magazine: How to Use Generators",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/MagazineElectronics02.png",
+      "icon": "https://pzwiki.net/w/images/d/d6/MagazineElectronics02.png",
       "in_game_id": "Base.ElectronicsMag4",
       "description": "",
       "count": 1,
@@ -15,7 +15,7 @@
     {
       "kind": "item",
       "name": "Magazine: Outfit Apocalypse",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Magazine_War2.png",
+      "icon": "https://pzwiki.net/w/images/a/a3/Magazine_War2.png",
       "in_game_id": "Base.ArmorMag1",
       "description": "",
       "count": 1,
@@ -24,7 +24,7 @@
     {
       "kind": "item",
       "name": "Magazine: The Farmers Guide",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Magazine_Farming9.png",
+      "icon": "https://pzwiki.net/w/images/d/df/Magazine_Farming9.png",
       "in_game_id": "Base.FarmingMag4",
       "description": "",
       "count": 1,
@@ -33,7 +33,7 @@
     {
       "kind": "item",
       "name": "M9 Pistol",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/HandGun3.png",
+      "icon": "https://pzwiki.net/w/images/9/92/HandGun3.png",
       "in_game_id": "Base.Pistol",
       "description": "",
       "count": 1,
@@ -42,7 +42,7 @@
     {
       "kind": "item",
       "name": "Box of 12g Rounds",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/ShotgunAmmoBox.png",
+      "icon": "https://pzwiki.net/w/images/0/06/ShotgunAmmoBox.png",
       "in_game_id": "Base.ShotgunShellsBox",
       "description": "",
       "count": 1,
@@ -51,7 +51,7 @@
     {
       "kind": "item",
       "name": "Fruit Salad",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/TZ_CraftSalat.png",
+      "icon": "https://pzwiki.net/w/images/3/35/TZ_CraftSalat.png",
       "in_game_id": "Base.FruitSalad",
       "description": "",
       "count": 1,
@@ -60,7 +60,7 @@
     {
       "kind": "item",
       "name": "Salad",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/TZ_CraftSalat.png",
+      "icon": "https://pzwiki.net/w/images/3/35/TZ_CraftSalat.png",
       "in_game_id": "Base.Salad",
       "description": "",
       "count": 1,
@@ -69,7 +69,7 @@
     {
       "kind": "item",
       "name": "Duct Tape",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/DuctTape.png",
+      "icon": "https://pzwiki.net/w/images/9/93/DuctTape.png",
       "in_game_id": "Base.DuctTape",
       "description": "",
       "count": 1,
@@ -78,7 +78,7 @@
     {
       "kind": "item",
       "name": "Wood Glue",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Woodglue.png",
+      "icon": "https://pzwiki.net/w/images/4/44/Woodglue.png",
       "in_game_id": "Base.Woodglue",
       "description": "",
       "count": 1,
@@ -87,7 +87,7 @@
     {
       "kind": "item",
       "name": "Duffel Bag",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/DuffelbagMilitary.png",
+      "icon": "https://pzwiki.net/w/images/d/d5/DuffelbagMilitary.png",
       "in_game_id": "Base.Bag_Military",
       "description": "",
       "count": 1,
@@ -96,7 +96,7 @@
     {
       "kind": "item",
       "name": "Hatchet",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/AxeHand.png",
+      "icon": "https://pzwiki.net/w/images/1/17/AxeHand.png",
       "in_game_id": "Base.HandAxe",
       "description": "",
       "count": 1,
@@ -105,7 +105,7 @@
     {
       "kind": "item",
       "name": "Crowbar",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/Crowbar.png",
+      "icon": "https://pzwiki.net/w/images/c/c0/Crowbar.png",
       "in_game_id": "Base.Crowbar",
       "description": "",
       "count": 1,
@@ -114,7 +114,7 @@
     {
       "kind": "item",
       "name": "First Aid Kit",
-      "icon": "https://pzwiki.net/w/index.php?title=Special:FilePath/FirstAid.png",
+      "icon": "https://pzwiki.net/w/images/6/6d/FirstAid.png",
       "in_game_id": "Base.FirstAidKit",
       "description": "",
       "count": 1,

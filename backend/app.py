@@ -18,6 +18,7 @@ from src.routes.site import site_bp
 from src.routes.admin import admin_bp
 from src.routes.claims import claims_bp
 from src.routes.rewards import rewards_bp
+from src.routes.reward_icons import reward_icons_bp
 from src.routes.boxes import boxes_bp
 from src.routes.inventory import inventory_bp
 from src.routes.invitations import invitations_bp
@@ -90,6 +91,7 @@ app.register_blueprint(site_bp)
 app.register_blueprint(admin_bp)
 app.register_blueprint(claims_bp)
 app.register_blueprint(rewards_bp)
+app.register_blueprint(reward_icons_bp)
 app.register_blueprint(boxes_bp)
 app.register_blueprint(inventory_bp)
 app.register_blueprint(invitations_bp)

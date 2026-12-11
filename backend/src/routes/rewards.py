@@ -13,7 +13,7 @@ from src.database import db
 from src.models.reward import Reward
 from src.models.shop_item import ShopItem
 from src.middleware.auth import moderator_required, admin_required
-from src.utils import audit, coins, paging
+from src.utils import audit, coins, paging, reward_icons
 from src.utils.rewards import validate_reward_payload, validate_usable_commands
 
 logger = logging.getLogger(__name__)
@@ -79,10 +79,12 @@ def create_reward(current_user):
             )
             session.add(reward)
             session.flush()
+            warning = reward_icons.sync(reward)
             audit.record(session, current_user['user_id'], 'reward.create',
                          target=f'reward:{reward.id}',
                          detail=f"{reward.kind} '{reward.name}'")
-            return jsonify({'message': 'Reward created', 'reward': reward.to_dict()}), 201
+            return jsonify({'message': 'Reward created', 'reward': reward.to_dict(),
+                            'warning': warning}), 201
     except Exception as e:
         logger.error(f"Create reward error: {e}")
         return jsonify({'error': 'Internal server error'}), 500
@@ -129,11 +131,13 @@ def update_reward(current_user, reward_id):
             changed = [f for f in fields if f in data]
             for field in changed:
                 setattr(reward, field, data[field])
+            warning = reward_icons.sync(reward) if 'icon' in changed else None
 
             audit.record(session, current_user['user_id'], 'reward.update',
                          target=f'reward:{reward_id}',
                          detail=f"'{reward.name}' changed: {', '.join(changed) or 'nothing'}")
-            return jsonify({'message': 'Reward updated', 'reward': reward.to_dict()}), 200
+            return jsonify({'message': 'Reward updated', 'reward': reward.to_dict(),
+                            'warning': warning}), 200
     except Exception as e:
         logger.error(f"Update reward error: {e}")
         return jsonify({'error': 'Internal server error'}), 500

@@ -335,8 +335,8 @@ function Shop() {
       // Include the reward definitions as well as the listings. A shop preset
       // is then portable on its own instead of silently skipping listings whose
       // rewards have not yet been created on the destination server.
-      rewards: [...rewards.values()].map(({ kind, name, description, icon, in_game_id, commands, active, coin_value }) =>
-        ({ kind, name, description, icon, in_game_id, commands, active, coin_value })),
+      rewards: [...rewards.values()].map(({ kind, name, description, icon, icon_source, in_game_id, commands, active, coin_value }) =>
+        ({ kind, name, description, icon: icon_source ?? icon, in_game_id, commands, active, coin_value })),
       categories: (shop?.categories || []).map(({ name, description, sort_order, active }) =>
         ({ name, description, sort_order, active })),
       items: (shop?.items || []).map((item) => ({

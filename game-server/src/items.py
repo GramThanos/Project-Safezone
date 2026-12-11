@@ -35,6 +35,7 @@ Uses `urllib` rather than `requests`, like :mod:`workshop` - this image pins a
 deliberately small dependency set and this needs one GET.
 """
 import datetime
+import hashlib
 import json
 import re
 import time
@@ -128,6 +129,45 @@ def parse_item_list(wikitext):
     return items, (version_match.group(1).strip() if version_match else None)
 
 
+def icon_path(file_name):
+    """Where MediaWiki keeps an uploaded file, relative to its images folder.
+
+    ``Axe.png`` lives at ``f/fb/Axe.png``: the first one and two hex digits of
+    the MD5 of the file's title in database form (spaces as underscores, first
+    letter upper case, as ``$wgCapitalLinks`` has it). Linking the file itself
+    rather than ``Special:FilePath`` matters because PZwiki puts its pages -
+    that redirect included - behind a Cloudflare challenge, which an ``<img>``
+    can never pass, while the static files are served as they are.
+    """
+    name = (file_name or '').strip().replace(' ', '_')
+    if not name:
+        return None
+    if '/' in name:          # already a path
+        return name
+    name = name[0].upper() + name[1:]
+    digest = hashlib.md5(name.encode('utf-8')).hexdigest()
+    return f'{digest[0]}/{digest[:2]}/{name}'
+
+
+def _with_icon_paths(payload):
+    """The catalog as served: icons as image paths under the current base.
+
+    Done on the way out rather than when parsing, so a copy cached before this
+    (bare file names under the old `Special:FilePath` base) is served right
+    without waiting a week for the refresh - which PZwiki's challenge may well
+    refuse anyway.
+    """
+    if not payload:
+        return payload
+    served = dict(payload)
+    served['icon_base'] = config.ITEM_CATALOG_ICON_BASE
+    served['items'] = [
+        dict(item, icon=icon_path(item['icon'])) if item.get('icon') else item
+        for item in payload.get('items') or []
+    ]
+    return served
+
+
 def _fetch():
     """Download and parse the catalog. Returns ``(payload, error)``."""
     request = urllib.request.Request(
@@ -163,7 +203,6 @@ def _fetch():
         'game_version': version,
         'fetched_at': int(time.time()),
         'source': config.ITEM_CATALOG_URL,
-        'icon_base': config.ITEM_CATALOG_ICON_BASE,
     }, None
 
 
@@ -204,17 +243,17 @@ def get_catalog(force=False):
         and (time.time() - cached.get('fetched_at', 0)) < config.ITEM_CATALOG_TTL
     )
     if fresh_enough:
-        return cached, None
+        return _with_icon_paths(cached), None
 
     # Somebody else is already fetching; their result will be along shortly.
     if cached and not force and not _claim_refresh():
-        return cached, None
+        return _with_icon_paths(cached), None
 
     payload, error = _fetch()
     if error:
         if cached:
             _log(f'Refresh failed, serving the cached copy: {error}')
-            return cached, error
+            return _with_icon_paths(cached), error
         _log(f'Could not build the item catalog: {error}')
         return None, error
 
@@ -222,4 +261,4 @@ def get_catalog(force=False):
     cache.set_value(CACHE_KEY, json.dumps(payload))
     _log(f"Catalog refreshed: {len(payload['items'])} items, "
          f"game {payload.get('game_version') or 'unknown'}")
-    return payload, None
+    return _with_icon_paths(payload), None
